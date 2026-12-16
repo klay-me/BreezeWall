@@ -1,14 +1,26 @@
-# 微澜 BreezeWall 1.0
+# 微澜 BreezeWall 1.1.0
 
-面向 Windows 11 x64 的单主屏本地视频壁纸程序。使用 Win32、GDI+ 与 D3D11 视频处理器。只读取本地文件，FFmpeg 在构建时已关闭网络协议。使用者自行选择文件，无需管理员权限。
+Windows 11 x64 单主屏视频壁纸。程序使用 Win32、GDI+、D3D11 和 WinHTTP，无需安装或管理员权限。播放器只读取本地文件，FFmpeg 的网络协议在编译时已关闭。
 
-## 使用
+## 快速开始
 
-把 BreezeWall 和 Mac 4K 壁纸两个文件夹一起复制到电脑，例如 D:\壁纸 下。应用文件夹需包含 EXE 和四个 DLL。启动 BreezeWall.exe 后点击一张图片，窗口会收至托盘。主屏幕使用居中裁切填充。单击托盘图标打开壁纸库，右键可退出。若需要手动定位文件，请点“打开视频”。优先使用电脑 SSD，避免播放时依赖 U 盘。
+1. 从 [GitHub Releases](https://github.com/klay-me/BreezeWall/releases) 下载并解压 Windows x64 包，保留 EXE 旁的四个 DLL。升级时先从托盘退出旧版。
+2. 双击 `BreezeWall.exe`。点击「下载中心」选片，或者点击「打开视频」选择本地 MOV、MP4。已有离线库时，把应用文件夹和 `Mac 4K 壁纸` 文件夹并排放在 SSD 上。软件会读取 `动态视频` 和同级 `静态图片` 里的同名 JPG。
+3. 选择视频后程序收至托盘。按 Win + D 查看桌面，单击托盘图标打开壁纸库，右键可暂停或退出。建议先试 30 帧和自动暂停。
+4. 在本地壁纸库点击「定时轮换」可设置 5、15、30 或 60 分钟，并切换随机顺序。默认关闭，仅轮换本地库和已下载的视频。暂停播放或正在选片、下载时暂缓切换。
+
+## 下载中心
+
+内置 160 条 macOS 航拍和主题壁纸索引，支持分类、搜索、按大小排序、星标收藏和查看已有视频。目录来自 macOS 的 WallpaperAerialsExtension。仓库和安装包只含索引，不含 Apple 的视频和预览图。资源归原权利人所有，链接和可用性可能变化。
+
+- 打开下载中心后，程序仅向 `https://sylvan.apple.com` 请求当前页缺少的预览图，每页最多六张。收起窗口后清空待加载任务并释放缩略图位图。已缓存的 PNG 留在 `%LOCALAPPDATA%\BreezeWall\Thumbnails`。
+- 确认后才下载原片，一次一个，可取消。下载使用 128 KiB 缓冲区，验证文件头和字节数后才将临时文件改名。校验不包含完整文件哈希。文件名包含标题和编号，程序不会覆盖已有文件。下载期间可以收起窗口，退出程序会中止下载。
+- 原片默认保存到 Windows「视频」下的 `BreezeWall` 文件夹，无法定位「视频」时使用 `%LOCALAPPDATA%\BreezeWall\Videos`。本地库可直接打开下载文件夹。识别已有片源使用标题或编号与文件大小，不需要重新下载或扫描整个视频内容。
+- 播放本地视频无需联网。收藏、帧率、轮换和上次选择保存在 `%LOCALAPPDATA%\BreezeWall\settings.ini`。
 
 ## 在 Windows 上开发
 
-[直接查看源码](src/) 或用 GitHub Desktop 登录后克隆此私有仓库。选片界面在 `src/gallery.h`，托盘和暂停逻辑在 `src/main.cpp`，桌面嵌入在 `src/desktop.h`，视频读取和渲染分别在 `src/reader.h` 和 `src/video.h`。
+[直接查看源码](src/) 或用 GitHub Desktop 登录后克隆此私有仓库。索引及筛选在 `src/catalog.h` 和 `src/catalog.inc`，后台下载在 `src/online.h`，选片界面在 `src/gallery.h`，托盘和暂停逻辑在 `src/main.cpp`，桌面嵌入在 `src/desktop.h`，视频读取和渲染分别在 `src/reader.h` 和 `src/video.h`。
 
 ### 首次编译
 
@@ -41,6 +53,14 @@ python3 package.py
 - 版本与校验值见 `bootstrap.sh`。应用图标已提供，生成代码在 `src/icon.cpp`。
 
 ## 实现和验证
+
+在有 C++20 编译器的开发机上可单独验证索引、去重、筛选和排序，无需访问网络或准备视频。
+
+```bash
+c++ -std=c++20 src/test_catalog.cpp -o build/test_catalog
+./build/test_catalog
+```
+
 
 - 通过 AVFormat 打开 MOV、MP4 中的 H.264 或 HEVC 轨道。只处理视频，不创建音频设备。AVCodec 结合 D3D11VA，使用同一设备的视频处理器输出到 DXGI blt 交换链。硬件解码失败会尝试标准缓冲池和兼容路径。
 - 对分层高帧率 HEVC，在 avcodec_send_packet 前按 NAL 的 temporal_id 筛选完整采样，保留原始 PTS、随机访问点和参数集。常规视频只限制显示帧率。兼容模式采用软件解码，输出限制到 1080p 和 15 帧，源解码仍可能消耗较多 CPU。
