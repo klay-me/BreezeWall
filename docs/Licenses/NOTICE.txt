@@ -1,0 +1,6 @@
+BreezeWall uses FFmpeg 8.1.4 shared libraries under the GNU LGPL v2.1 or later.
+Copyright (c) the FFmpeg developers. https://ffmpeg.org/
+No changes were made to the FFmpeg sources. Network support is disabled.
+The corresponding source archive and build scripts are included in BreezeWall-Source.zip alongside this folder.
+The DLLs are replaceable. Modification for personal use and reverse engineering for debugging modifications to the libraries are permitted.
+LLVM-MinGW and libc++ notices are in LLVM.txt.
