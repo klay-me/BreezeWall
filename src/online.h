@@ -76,7 +76,7 @@ static Result fetch(int id,bool picture,unsigned epoch=0){
     if(fs::exists(finalPath,ec))return Busy;
     auto space=fs::space(finalPath.parent_path(),ec);
     if(!ec&&space.available<expected+16*1024*1024)return NoSpace;
-    Http session(WinHttpOpen(L"BreezeWall/1.1",WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,nullptr,nullptr,0));
+    Http session(WinHttpOpen(L"BreezeWall/1.2",WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,nullptr,nullptr,0));
     if(!session.h)return Network;
     WinHttpSetTimeouts(session,5000,7000,7000,12000);
     Http connection(WinHttpConnect(session,L"sylvan.apple.com",INTERNET_DEFAULT_HTTPS_PORT,0));

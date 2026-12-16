@@ -1,6 +1,7 @@
 #pragma once
 #include <gdiplus.h>
 #include "online.h"
+#include "startup.h"
 namespace G=Gdiplus;
 static constexpr int WW=740,HH=558;
 static float scale=1;
@@ -109,6 +110,7 @@ static int hit(int x,int y){
         }else{
             if(x>=26&&x<142)return 30;
             if(x>=154&&x<302)return 32;
+            if(x>=314&&x<562)return 36;
             if(x>=574&&x<714)return 33;
         }
     }
@@ -176,6 +178,8 @@ static void gallery(HDC dc,int width,int height){
         box(26,77,116,34,9,hover==30?hot:card);label(L"下一张  ›",26,77,116,34,14,ink,true);
         box(154,77,148,34,9,hover==32?hot:card);
         label(minutes?(shuffle?S(L"随机 "):S(L"顺序 "))+std::to_wstring(minutes)+L" 分钟":L"定时轮换  ·  关",154,77,148,34,13,minutes?mint:ink,true);
+        box(314,77,248,34,9,hover==36?hot:card);
+        label(login::caption(),314,77,248,34,13,login::state==login::State::On?mint:ink,true);
         box(574,77,140,34,9,hover==33?hot:card);label(L"打开下载文件夹",574,77,140,34,13,ink,true);
     }
     if(active>=0){

@@ -51,6 +51,8 @@ static void center(bool enabled){
     }
 }
 static void show(){
+    login::restore.interact();
+    login::readState();
     if(current.empty() && list.empty())discover();
     ShowWindow(mainWin,SW_RESTORE);SetForegroundWindow(mainWin);
     if(online::browsing){online::index(list);online::filter();page=std::min(page,std::max(0,(itemCount()-1)/6));}
@@ -61,6 +63,7 @@ static void hide(){
     ShowWindow(mainWin,SW_HIDE);online::clearRequests();clearImages();hover=-1;
 }
 static void notice(const S& s){
+    if(login::restore.quiet)return;
     auto data=tray;data.uFlags=NIF_INFO;data.dwInfoFlags=NIIF_INFO|NIIF_NOSOUND;
     wcscpy_s(data.szInfoTitle,L"微澜  BreezeWall");wcsncpy_s(data.szInfo,s.c_str(),_TRUNCATE);
     Shell_NotifyIconW(NIM_MODIFY,&data);
@@ -73,15 +76,20 @@ static void release(){
 }
 static bool hold(){return manual||locked||monitorOff||covered;}
 static void report(S s){
+    if(login::restore.quiet){
+        infoLine=s.substr(0,s.find(L'\n'));
+        refresh();return;
+    }
     show();MessageBoxW(mainWin,s.c_str(),L"微澜 · 播放提示",MB_OK|MB_ICONINFORMATION);
 }
 static bool launch(bool software=false,bool compact=true){
     if(current.empty()||changing||quitting)return false;
     changing=true;release();
+    bool waitingForDesktop=false;
     S error;
     try{
         if(!existsFile(current))throw std::runtime_error("File not found");
-        if(!attach()){error=L"未找到桌面图层，请确认已开启“显示桌面图标”，然后在托盘选择“重新连接桌面”。";throw std::runtime_error("Explorer");}
+        if(!attach()){waitingForDesktop=true;error=L"未找到桌面图层，请确认已开启“显示桌面图标”，然后在托盘选择“重新连接桌面”。";throw std::runtime_error("Explorer");}
         bool soft=software||forcedSoft;
         auto open=[&](bool hw,bool reduced=false){
             player=std::make_unique<Player>(canvas,hw?cap:std::min(15,cap));
@@ -105,6 +113,9 @@ static bool launch(bool software=false,bool compact=true){
         if(error.empty())error=L"无法打开视频。请检查文件是否仍在本机，格式须为 H.264 或 HEVC 编码的 MOV / MP4。\n\n"+wide(e.what());
     }
     if(!error.empty()){
+        if(waitingForDesktop && login::restore.waitForShell(clockNow())){
+            changing=false;return false;
+        }
         manual=true;refresh();report(error);
         changing=false;return false;
     }
@@ -149,7 +160,7 @@ static void updatePause(){
         }
     }else{
         idleAt=0;
-        if(!player)launch();
+        if(!player && clockNow()>=login::restore.next)launch();
     }
 }
 static void turnPage(int dir){
@@ -221,8 +232,21 @@ static void downloaded(int id,int result){
     else infoLine=result==Disk?L"保存失败，请检查下载目录权限和剩余空间":L"连接苹果服务器失败，检查网络后再点击重试";
     if(!IsWindowVisible(mainWin))notice(infoLine);refresh();
 }
+static void toggleStartup(){
+    if(!login::toggle()){
+        report(login::state==login::State::Conflict?
+            L"无法确认启动快捷方式的归属。请按 Win + R，输入 shell:startup，检查 BreezeWall.lnk。未覆盖其他快捷方式。":
+            L"启动设置可能已变化或无法写入。请重新打开菜单检查，或查看当前用户的启动文件夹。");
+        return;
+    }
+    const bool enabled=login::state==login::State::On;
+    infoLine=enabled?(current.empty()?L"已开启自启动，请先选择一段本地视频":L"已开启自启动，下次登录后将在后台播放上次的壁纸"):
+                     L"已关闭自启动，已移除启动快捷方式";
+    if(!IsWindowVisible(mainWin))notice(infoLine);
+}
 static void action(int id){
     if(changing||quitting)return;
+    login::restore.interact();
     if(id>=0&&id<6 && page*6+id<itemCount()){
         if(online::browsing)pickOnline(online::rows[page*6+id]);else choose(list[page*6+id]);
     }
@@ -240,6 +264,7 @@ static void action(int id){
     else if(id==28){forcedSoft=!forcedSoft;save(L"CPU",forcedSoft?L"1":L"0");restart();}
     else if(id==29){quitting=true;DestroyWindow(mainWin);return;}
     else if(id==30)advance();
+    else if(id==36)toggleStartup();
     else if(id==35){show();center(true);}
     else if(id==31){show();center(!online::browsing);}
     else if(id==32)rotation();
@@ -258,6 +283,7 @@ static void action(int id){
     refresh();
 }
 static void popup(){
+    login::readState();
     HMENU m=CreatePopupMenu();
     auto item=[&](UINT id,S text,bool tick=false){
         AppendMenuW(m,MF_STRING|(tick?MF_CHECKED:0)|(id?0:MF_GRAYED),id,text.c_str());
@@ -268,6 +294,7 @@ static void popup(){
     item(20,L"15 帧 / 秒     省电",cap==15);item(21,L"30 帧 / 秒     均衡",cap==30);
     item(22,L"60 帧 / 秒     流畅",cap==60);sep();
     item(24,L"窗口最大化或全屏时暂停",autoPause);
+    item(36,login::caption(),login::state==login::State::On);
     item(28,L"兼容模式（软件解码）",forcedSoft);
     item(27,L"重新连接桌面");sep();item(29,L"退出并恢复原壁纸");
     POINT p;GetCursorPos(&p);SetForegroundWindow(mainWin);
@@ -397,13 +424,22 @@ static LRESULT CALLBACK panelProc(HWND h,UINT msg,WPARAM w,LPARAM l){
     return DefWindowProcW(h,msg,w,l);
 }
 int WINAPI wWinMain(HINSTANCE instance,HINSTANCE,LPWSTR,int){
-    if(auto h=FindWindowW(panelClass,nullptr)){PostMessageW(h,WM_APP+11,0,0);return 0;}
+    int argc=0;auto argv=CommandLineToArgvW(GetCommandLineW(),&argc);
+    const bool atLogin=argv && argc==2 && !wcscmp(argv[1],login::argument);
+    fs::path selected;
+    if(argv&&argc>=2&&movie(argv[1]))selected=argv[1];
+    LocalFree(argv);
+    if(auto h=FindWindowW(panelClass,nullptr)){
+        if(!atLogin)PostMessageW(h,WM_APP+11,0,0);
+        return 0;
+    }
+    login::restore.quiet=atLogin;
     SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_APPLICATION_DIR|LOAD_LIBRARY_SEARCH_SYSTEM32);
     SetErrorMode(SEM_FAILCRITICALERRORS);av_log_set_level(AV_LOG_ERROR);
     CoInitializeEx(nullptr,COINIT_APARTMENTTHREADED);
     G::GdiplusStartupInput input;ULONG_PTR token=0;G::GdiplusStartup(&token,&input,nullptr);
     wchar_t file[4096]={};GetModuleFileNameW(nullptr,file,4096);
-    appDir=fs::path(file).parent_path();
+    login::executable=file;appDir=login::executable.parent_path();
     wchar_t local[MAX_PATH]={};SHGetFolderPathW(nullptr,CSIDL_LOCAL_APPDATA,nullptr,SHGFP_TYPE_CURRENT,local);
     ini=fs::path(local)/L"BreezeWall"/L"settings.ini";
     std::error_code ec;fs::create_directories(ini.parent_path(),ec);
@@ -416,8 +452,7 @@ int WINAPI wWinMain(HINSTANCE instance,HINSTANCE,LPWSTR,int){
     shuffle=get(L"Shuffle")==L"1";nextChange=clockNow()+minutes*60;
     auto c=get(L"Cap");cap=c==L"15"?15:c==L"60"?60:30;
     autoPause=get(L"AutoPause")!=L"0";forcedSoft=get(L"CPU")==L"1";current=get(L"File");
-    int argc=0;auto argv=CommandLineToArgvW(GetCommandLineW(),&argc);
-    if(argv&&argc>=2&&movie(argv[1]))current=argv[1];LocalFree(argv);
+    if(!selected.empty())current=selected;
     taskbar=RegisterWindowMessageW(L"TaskbarCreated");
     icon=(HICON)LoadImageW(instance,MAKEINTRESOURCEW(101),IMAGE_ICON,0,0,LR_DEFAULTSIZE|LR_SHARED);
     WNDCLASSW wc{};wc.hInstance=instance;wc.hIcon=icon;wc.hCursor=LoadCursorW(nullptr,IDC_ARROW);
@@ -433,8 +468,13 @@ int WINAPI wWinMain(HINSTANCE instance,HINSTANCE,LPWSTR,int){
     DragAcceptFiles(mainWin,TRUE);
     WTSRegisterSessionNotification(mainWin,NOTIFY_FOR_THIS_SESSION);
     powerNotify=RegisterPowerSettingNotification(mainWin,&GUID_CONSOLE_DISPLAY_STATE,DEVICE_NOTIFY_WINDOW_HANDLE);
-    addTray();discover();SetTimer(mainWin,1,800,nullptr);
-    if(!current.empty()&&registered){if(launch()&&player->d)notice(L"已恢复上次的壁纸。单击托盘图标可更换。");}
+    addTray();SetTimer(mainWin,1,800,nullptr);
+    if(atLogin && !existsFile(current)){
+        infoLine=current.empty()?L"请选择一段视频，下次登录后会自动播放":L"找不到上次的壁纸，请重新选择视频";
+        current.clear();
+    }else discover();
+    if(atLogin){first=false;updatePause();}
+    else if(!current.empty()&&registered){if(launch()&&player->d)notice(L"已恢复上次的壁纸。单击托盘图标可更换。");}
     else show();
     HANDLE timer=CreateWaitableTimerExW(nullptr,nullptr,0x2,TIMER_ALL_ACCESS);
     if(!timer)timer=CreateWaitableTimerW(nullptr,FALSE,nullptr);
