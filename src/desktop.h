@@ -5,6 +5,7 @@
 #include <shlobj.h>
 #include <filesystem>
 #include <fstream>
+#include "coverage.h"
 namespace fs=std::filesystem;
 using S=std::wstring;
 static std::string utf(const S& s){
@@ -25,7 +26,7 @@ static S get(const wchar_t* key,const wchar_t* def=L""){
     wchar_t b[4096]={};GetPrivateProfileStringW(L"Player",key,def,b,4096,ini.c_str());return b;
 }
 static void save(const wchar_t* key,const S& v){WritePrivateProfileStringW(L"Player",key,v.c_str(),ini.c_str());}
-static HWND mainWin=nullptr,canvas=nullptr;
+static HWND mainWin=nullptr;
 static constexpr wchar_t surfaceClass[]=L"BreezeWall.Surface.1";
 static RECT monitorRect(bool work=false){
     MONITORINFO mi{sizeof(mi)};
@@ -66,7 +67,7 @@ static HWND desktopHost(HWND& below){
     }
     return result;
 }
-static bool attach(){
+static bool attach(HWND& canvas){
     HWND below=nullptr,host=desktopHost(below);if(!host)return false;
     RECT a=monitorRect();POINT pos{a.left,a.top};ScreenToClient(host,&pos);
     DWORD ex=WS_EX_NOACTIVATE|WS_EX_TOOLWINDOW|WS_EX_TRANSPARENT;
@@ -77,13 +78,21 @@ static bool attach(){
     if(below && !SetLayeredWindowAttributes(canvas,0,255,LWA_ALPHA))return false;
     return SetWindowPos(canvas,below?below:HWND_TOP,pos.x,pos.y,a.right-a.left,a.bottom-a.top,SWP_NOACTIVATE|SWP_SHOWWINDOW);
 }
-static bool hiddenDesktop(){
-    HWND fg=GetForegroundWindow();
-    if(!fg || IsIconic(fg)||!IsWindowVisible(fg)||fg==mainWin||fg==canvas||fg==GetShellWindow()
-       ||sameClass(fg,L"Progman")||sameClass(fg,L"WorkerW")||sameClass(fg,L"Shell_TrayWnd"))return false;
-    if(MonitorFromWindow(fg,MONITOR_DEFAULTTONEAREST)!=MonitorFromPoint({0,0},MONITOR_DEFAULTTOPRIMARY))return false;
-    if(IsZoomed(fg))return true;
-    RECT r{},a=monitorRect(true);
-    if(FAILED(DwmGetWindowAttribute(fg,DWMWA_EXTENDED_FRAME_BOUNDS,&r,sizeof(r)))&&!GetWindowRect(fg,&r))return false;
-    return r.left<=a.left+3 && r.top<=a.top+3 && r.right>=a.right-3 && r.bottom>=a.bottom-3;
+static int desktopCoverage(bool partial){
+    struct Scan {DesktopCoverage area;HWND shell;};
+    Scan scan{DesktopCoverage(monitorRect(true)),GetShellWindow()};
+    EnumWindows([](HWND h,LPARAM param)->BOOL{
+        auto& scan=*reinterpret_cast<Scan*>(param);
+        if(h==scan.shell)return FALSE;
+        if(h==mainWin||!IsWindowVisible(h)||IsIconic(h))return TRUE;
+        const auto ex=GetWindowLongPtrW(h,GWL_EXSTYLE);
+        if(ex&(WS_EX_TRANSPARENT|WS_EX_LAYERED|WS_EX_TOOLWINDOW))return TRUE;
+        if(sameClass(h,L"Progman")||sameClass(h,L"WorkerW")||sameClass(h,L"Shell_TrayWnd"))return TRUE;
+        DWORD cloaked=0;
+        if(FAILED(DwmGetWindowAttribute(h,DWMWA_CLOAKED,&cloaked,sizeof(cloaked)))||cloaked)return TRUE;
+        RECT r{};
+        if(FAILED(DwmGetWindowAttribute(h,DWMWA_EXTENDED_FRAME_BOUNDS,&r,sizeof(r))))return TRUE;
+        return scan.area.subtract(r);
+    },reinterpret_cast<LPARAM>(&scan));
+    return scan.area.percent(partial);
 }

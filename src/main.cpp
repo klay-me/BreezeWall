@@ -2,6 +2,7 @@
 #define _WIN32_WINNT 0x0A00
 #include "video.h"
 #include "desktop.h"
+#include "playback.h"
 #include "gallery.h"
 #include <windowsx.h>
 #include <dbt.h>
@@ -19,6 +20,7 @@ static HICON icon=nullptr;
 static void refresh(){
     if(IsWindowVisible(mainWin))InvalidateRect(mainWin,nullptr,FALSE);
     auto text=L"微澜 · "+runtimeText()+(current.empty()?L"":L"\n"+current.stem().wstring());
+    if(registered&&!wcsncmp(tray.szTip,text.c_str(),std::size(tray.szTip)-1))return;
     wcsncpy_s(tray.szTip,text.c_str(),_TRUNCATE);
     if(registered)Shell_NotifyIconW(NIM_MODIFY,&tray);
 }
@@ -31,6 +33,7 @@ static void addTray(){
 static void loadPage(){
     clearImages();hover=-1;
     if(IsWindowVisible(mainWin)){
+        for(int i=0;i<6;i++)requestPoster(i);
         try{online::requestPage(page,[](const auto& p){return !p.empty()&&existsFile(posterFor(p));});}
         catch(...){infoLine=L"无法加载预览，请稍后重试";}
     }
@@ -60,7 +63,7 @@ static void show(){
 }
 static void hide(){
     if(!registered){addTray();if(!registered)return;}
-    ShowWindow(mainWin,SW_HIDE);online::clearRequests();clearImages();hover=-1;
+    ShowWindow(mainWin,SW_HIDE);online::clearRequests();clearImages(true);hover=-1;
 }
 static void notice(const S& s){
     if(login::restore.quiet)return;
@@ -69,10 +72,8 @@ static void notice(const S& s){
     Shell_NotifyIconW(NIM_MODIFY,&data);
 }
 static void release(){
-    if(player)position=std::max(0.,player->last);
+    if(player)position=player->stop();
     player.reset();
-    HWND old=canvas;canvas=nullptr;
-    if(old&&IsWindow(old))DestroyWindow(old);
 }
 static bool hold(){return manual||locked||monitorOff||covered;}
 static void report(S s){
@@ -89,26 +90,15 @@ static bool launch(bool software=false,bool compact=true){
     S error;
     try{
         if(!existsFile(current))throw std::runtime_error("File not found");
-        if(!attach()){waitingForDesktop=true;error=L"未找到桌面图层，请确认已开启“显示桌面图标”，然后在托盘选择“重新连接桌面”。";throw std::runtime_error("Explorer");}
         bool soft=software||forcedSoft;
-        auto open=[&](bool hw,bool reduced=false){
-            player=std::make_unique<Player>(canvas,hw?cap:std::min(15,cap));
-            player->open(utf(current.wstring()).c_str(),hw,position,reduced);
-        };
-        if(!soft){
-            try{
-                if(compact){
-                    try{open(true,true);}
-                    catch(const std::exception&){player.reset();open(true,false);}
-                }else open(true,false);
-            }
-            catch(const std::exception&){
-                player.reset();open(false);
-                notice(L"硬件播放不可用，已改用软件解码。建议检查 Intel 核显驱动。");
-            }
-        }else open(false);
+        player=std::make_unique<Playback>();
+        player->open(mainWin,utf(current.wstring()),cap,position,soft,compact);
+        player->control(hold()||retry,false);
+        if(!soft&&!player->hardware)notice(L"硬件播放不可用，已改用软件解码。建议检查 Intel 核显驱动。");
         save(L"File",current.wstring());
     }catch(const std::exception& e){
+        waitingForDesktop=player&&player->missingDesktop;
+        if(waitingForDesktop)error=L"未找到桌面图层，请确认已开启“显示桌面图标”，然后在托盘选择“重新连接桌面”。";
         release();
         if(error.empty())error=L"无法打开视频。请检查文件是否仍在本机，格式须为 H.264 或 HEVC 编码的 MOV / MP4。\n\n"+wide(e.what());
     }
@@ -120,6 +110,18 @@ static bool launch(bool software=false,bool compact=true){
         changing=false;return false;
     }
     changing=false;refresh();return true;
+}
+static void playbackEnded(){
+    // An old notification may arrive after the user has selected another file.
+    if(changing||quitting||retry||!player||!player->finished())return;
+    if(player->failure.empty()){PostMessageW(mainWin,REBUILD,0,0);return;}
+    const auto error=wide(player->failure.c_str());
+    const bool hw=player->hardware,reduced=player->compactPool;
+    release();
+    if(hold())return;
+    if(hw&&existsFile(current)){
+        if(launch(!reduced,false)&&player&&!player->hardware)notice(L"硬件播放中断，已启用软件兼容模式。");
+    }else{manual=true;report(L"播放已停止，请检查视频文件或重新选择。\n"+error);}
 }
 static void choose(const fs::path& p){
     if(changing||!movie(p))return;
@@ -148,20 +150,22 @@ static void browse(){
     if(GetOpenFileNameW(&o))choose(path);
 }
 static void updatePause(){
-    bool before=covered;
-    covered=autoPause&&hiddenDesktop();
-    if(before!=covered)refresh();
     if(changing||current.empty()||quitting)return;
+    bool before=covered,slow=player&&player->dimmed;
+    const bool canReduce=adaptive&&cap>15;
+    const int percent=(autoPause||canReduce)&&!locked&&!monitorOff?desktopCoverage(canReduce):0;
+    covered=autoPause&&percent==100;
     if(hold()){
         if(!idleAt)idleAt=clockNow();
-        if(player)player->resume();
         if(player && (locked||monitorOff||(covered && clockNow()-idleAt>45))){
             release();refresh();
         }
     }else{
         idleAt=0;
-        if(!player && clockNow()>=login::restore.next)launch();
+        if(!retry&&!player && clockNow()>=login::restore.next)launch();
     }
+    if(player)player->control(hold()||retry,canReduce&&reduceRefresh(percent,slow));
+    if(before!=covered||slow!=bool(player&&player->dimmed))refresh();
 }
 static void turnPage(int dir){
     int n=std::clamp(page+dir,0,std::max(0,(itemCount()-1)/6));
@@ -225,6 +229,7 @@ static void downloaded(int id,int result){
             choose(available[id]);return;
         }
         if(browsing&&category==7)filterPage();
+        else if(!browsing&&IsWindowVisible(mainWin))loadPage();
     }else if(result==Cancelled)infoLine=L"已取消下载";
     else if(result==NoSpace)infoLine=L"磁盘空间不足，请释放空间后重试";
     else if(result==Invalid)infoLine=L"原片大小或格式与目录不符，已停止下载";
@@ -258,13 +263,14 @@ static void action(int id){
     }else if(id==24){autoPause=!autoPause;save(L"AutoPause",autoPause?L"1":L"0");updatePause();}
     else if(id==25){
         if(current.empty()){show();return;}
-        manual=!manual;if(player)player->resume();updatePause();
+        manual=!manual;updatePause();
     }else if(id==26){show();if(online::browsing)center(false);}
     else if(id==27){restart();}
     else if(id==28){forcedSoft=!forcedSoft;save(L"CPU",forcedSoft?L"1":L"0");restart();}
     else if(id==29){quitting=true;DestroyWindow(mainWin);return;}
     else if(id==30)advance();
     else if(id==36)toggleStartup();
+    else if(id==37){adaptive=!adaptive;save(L"Adaptive",adaptive?L"1":L"0");updatePause();}
     else if(id==35){show();center(true);}
     else if(id==31){show();center(!online::browsing);}
     else if(id==32)rotation();
@@ -293,29 +299,15 @@ static void popup(){
     item(30,L"下一张");item(25,manual?L"继续播放":L"暂停播放");sep();
     item(20,L"15 帧 / 秒     省电",cap==15);item(21,L"30 帧 / 秒     均衡",cap==30);
     item(22,L"60 帧 / 秒     流畅",cap==60);sep();
-    item(24,L"窗口最大化或全屏时暂停",autoPause);
+    item(24,L"桌面完全被遮挡时暂停",autoPause);
+    item(37,L"遮挡节能（遮住 75% 时降至 15 帧）",adaptive);
     item(36,login::caption(),login::state==login::State::On);
     item(28,L"兼容模式（软件解码）",forcedSoft);
     item(27,L"重新连接桌面");sep();item(29,L"退出并恢复原壁纸");
     POINT p;GetCursorPos(&p);SetForegroundWindow(mainWin);
     auto cmd=TrackPopupMenu(m,TPM_RETURNCMD|TPM_RIGHTBUTTON|TPM_NONOTIFY,p.x,p.y,0,mainWin,nullptr);
     DestroyMenu(m);PostMessageW(mainWin,WM_NULL,0,0);
-    if(player)player->resume();
     if(cmd)action(cmd);
-}
-static LRESULT CALLBACK wallpaperProc(HWND h,UINT msg,WPARAM w,LPARAM l){
-    if(msg==WM_NCHITTEST)return HTTRANSPARENT;
-    if(msg==WM_MOUSEACTIVATE)return MA_NOACTIVATE;
-    if(msg==WM_ERASEBKGND)return 1;
-    if(msg==WM_PAINT){
-        PAINTSTRUCT ps;HDC dc=BeginPaint(h,&ps);
-        if(player&&player->wnd==h)player->paint(dc);EndPaint(h,&ps);return 0;
-    }
-    if(msg==WM_NCDESTROY && h==canvas){
-        canvas=nullptr;
-        if(!quitting&&!changing)PostMessageW(mainWin,REBUILD,0,0);
-    }
-    return DefWindowProcW(h,msg,w,l);
 }
 static void editLayout(){
     if(!online::edit)return;
@@ -341,8 +333,8 @@ static LRESULT CALLBACK panelProc(HWND h,UINT msg,WPARAM w,LPARAM l){
     switch(msg){
     case WM_ERASEBKGND:return 1;
     case WM_PAINT:{
-        PAINTSTRUCT ps;HDC dc=BeginPaint(h,&ps);RECT rc{};GetClientRect(h,&rc);
-        if(rc.right&&rc.bottom)gallery(dc,rc.right,rc.bottom);EndPaint(h,&ps);return 0;
+        PAINTSTRUCT ps;HDC dc=BeginPaint(h,&ps);
+        gallery(dc,ps.rcPaint);EndPaint(h,&ps);return 0;
     }
     case WM_CTLCOLOREDIT:{
         HDC dc=(HDC)w;SetTextColor(dc,RGB(243,248,251));SetBkColor(dc,RGB(27,43,55));
@@ -353,23 +345,30 @@ static LRESULT CALLBACK panelProc(HWND h,UINT msg,WPARAM w,LPARAM l){
             wchar_t text[90]{};GetWindowTextW(online::edit,text,90);
             online::search=text;infoLine.clear();filterPage();
         }return 0;
+    case posters::Ready:
+        if(w<6&&IsWindowVisible(h)){
+            if(auto img=posters::worker.take(int(w),unsigned(l))){
+                posters::slots[w].set(std::move(img));invalidateItem(int(w));
+            }
+        }
+        return 0;
     case online::IMAGE:
-        if(online::browsing&&w<online::count){
+        if(IsWindowVisible(h)&&online::browsing&&w<online::count){
             failedPreview[w]=l!=online::Ok;
             for(int n=0;n<6&&page*6+n<itemCount();n++)if(online::rows[page*6+n]==int(w)){
-                built[n]=false;thumbs[n].reset();
+                if(l==online::Ok)requestPoster(n);
+                else invalidateItem(n);
             }
-            InvalidateRect(h,nullptr,FALSE);
         }return 0;
-    case online::PROGRESS:if(IsWindowVisible(h))InvalidateRect(h,nullptr,FALSE);return 0;
+    case online::PROGRESS:if(IsWindowVisible(h))invalidateArea(20,112,700,33);return 0;
     case online::COMPLETE:downloaded(int(w),int(l));return 0;
     case WM_MOUSEMOVE:{
         int i=hit(int(GET_X_LPARAM(l)/scale),int(GET_Y_LPARAM(l)/scale));
-        if(i!=hover){hover=i;InvalidateRect(h,nullptr,FALSE);}
+        if(i!=hover){invalidateItem(hover);hover=i;invalidateItem(i);}
         if(i!=-1)SetCursor(LoadCursorW(nullptr,IDC_HAND));
         TRACKMOUSEEVENT track{sizeof(track),TME_LEAVE,h,0};TrackMouseEvent(&track);return 0;
     }
-    case WM_MOUSELEAVE:hover=-1;InvalidateRect(h,nullptr,FALSE);return 0;
+    case WM_MOUSELEAVE:invalidateItem(hover);hover=-1;return 0;
     case WM_LBUTTONUP:SetFocus(h);action(hit(int(GET_X_LPARAM(l)/scale),int(GET_Y_LPARAM(l)/scale)));return 0;
     case WM_MOUSEWHEEL:turnPage(GET_WHEEL_DELTA_WPARAM(w)>0?-1:1);return 0;
     case WM_KEYDOWN:
@@ -387,10 +386,11 @@ static LRESULT CALLBACK panelProc(HWND h,UINT msg,WPARAM w,LPARAM l){
     case TRAY:
         if(l==WM_RBUTTONUP)popup();else if(l==WM_LBUTTONUP)show();return 0;
     case WM_APP+11: show();return 0;
+    case Playback::Finished:playbackEnded();return 0;
     case WM_TIMER:
         if(w==1&&!changing){
             if(!registered)addTray();
-            if(player&&!IsWindow(canvas))PostMessageW(h,REBUILD,0,0);
+            playbackEnded();
             updatePause();
             if(minutes && list.size()>1 && player && !hold() && clockNow()>=nextChange &&
                !IsWindowVisible(mainWin) && online::active<0 && !retry)advance();
@@ -400,7 +400,7 @@ static LRESULT CALLBACK panelProc(HWND h,UINT msg,WPARAM w,LPARAM l){
         return 0;
     case WM_DISPLAYCHANGE:
     case REBUILD:
-        if(!quitting){retry=true;SetTimer(h,2,1100,nullptr);}return 0;
+        if(!quitting){retry=true;if(player)player->control(true,false);SetTimer(h,2,1100,nullptr);}return 0;
     case WM_WTSSESSION_CHANGE:
         if(w==WTS_SESSION_LOCK)locked=true;
         if(w==WTS_SESSION_UNLOCK)locked=false;
@@ -452,6 +452,7 @@ int WINAPI wWinMain(HINSTANCE instance,HINSTANCE,LPWSTR,int){
     shuffle=get(L"Shuffle")==L"1";nextChange=clockNow()+minutes*60;
     auto c=get(L"Cap");cap=c==L"15"?15:c==L"60"?60:30;
     autoPause=get(L"AutoPause")!=L"0";forcedSoft=get(L"CPU")==L"1";current=get(L"File");
+    adaptive=get(L"Adaptive")==L"1";
     if(!selected.empty())current=selected;
     taskbar=RegisterWindowMessageW(L"TaskbarCreated");
     icon=(HICON)LoadImageW(instance,MAKEINTRESOURCEW(101),IMAGE_ICON,0,0,LR_DEFAULTSIZE|LR_SHARED);
@@ -474,34 +475,14 @@ int WINAPI wWinMain(HINSTANCE instance,HINSTANCE,LPWSTR,int){
         current.clear();
     }else discover();
     if(atLogin){first=false;updatePause();}
-    else if(!current.empty()&&registered){if(launch()&&player->d)notice(L"已恢复上次的壁纸。单击托盘图标可更换。");}
+    else if(!current.empty()&&registered){if(launch()&&player->hardware)notice(L"已恢复上次的壁纸。单击托盘图标可更换。");}
     else show();
-    HANDLE timer=CreateWaitableTimerExW(nullptr,nullptr,0x2,TIMER_ALL_ACCESS);
-    if(!timer)timer=CreateWaitableTimerW(nullptr,FALSE,nullptr);
     MSG m{};
-    while(!quitting){
-        while(PeekMessageW(&m,nullptr,0,0,PM_REMOVE)){
-            if(m.message==WM_QUIT){quitting=true;break;}
-            TranslateMessage(&m);DispatchMessageW(&m);
-        }
-        if(quitting)break;
-        if(!player||hold()||retry){WaitMessage();continue;}
-        try{
-            double wait=player->tick(clockNow());
-            if(wait<=0)continue;
-            wait=std::min(wait,0.25);
-            LARGE_INTEGER due;due.QuadPart=-std::max<LONGLONG>(1,LONGLONG(wait*10000000));
-            if(timer&&SetWaitableTimer(timer,&due,0,nullptr,nullptr,FALSE))
-                MsgWaitForMultipleObjectsEx(1,&timer,INFINITE,QS_ALLINPUT,MWMO_INPUTAVAILABLE);
-            else MsgWaitForMultipleObjectsEx(0,nullptr,DWORD(ceil(wait*1000)),QS_ALLINPUT,MWMO_INPUTAVAILABLE);
-        }catch(const std::exception& e){
-            bool hw=player&&player->d,reduced=hw&&player->smallPool;release();
-            if(hw&&existsFile(current)){
-                if(launch(!reduced,false)&&player&&!player->d)notice(L"硬件播放中断，已启用软件兼容模式。");
-            }else{manual=true;report(L"播放已停止，请检查视频文件或重新选择。\n"+wide(e.what()));}
-        }
+    while(!quitting&&GetMessageW(&m,nullptr,0,0)>0){
+        TranslateMessage(&m);DispatchMessageW(&m);
     }
+    release();
+    posters::worker.finish();clearImages(true);
     online::finish();
-    if(timer)CloseHandle(timer);
     G::GdiplusShutdown(token);CoUninitialize();return 0;
 }

@@ -1,6 +1,6 @@
-# 微澜 BreezeWall 1.2.0
+# 微澜 BreezeWall 1.2.2-local
 
-Windows 11 x64 单主屏视频壁纸。程序使用 Win32、GDI+、D3D11 和 WinHTTP，无需安装或管理员权限。播放器只读取本地文件，FFmpeg 的网络协议在编译时已关闭。
+Windows 11 x64 单主屏视频壁纸。程序使用 Win32、GDI+、Windows Imaging Component、D3D11 和 WinHTTP，无需安装或管理员权限。播放器只读取本地文件，FFmpeg 的网络协议在编译时已关闭。
 
 ## 快速开始
 
@@ -18,6 +18,14 @@ Windows 11 x64 单主屏视频壁纸。程序使用 Win32、GDI+、D3D11 和 Win
 - 通过快捷方式重复启动时不会唤出已运行的窗口。桌面未准备好时会在后台有限重试。手动双击 EXE 仍可打开已运行的微澜。
 - 1.2 延续 1.1 的下载中心和定时轮换，视频解码和渲染代码未变。
 
+## 流畅播放与缩略图
+
+视频播放线程管理壁纸窗口、解码器、定时器和画面提交。打开选片窗口、拖动窗口和弹出菜单时，播放线程继续运行。自动暂停和遮挡节能会忽略微澜自己的选片窗口。主动换片、切换解码模式或更改帧率会重新打开播放器。
+
+第一次打开图库时，缩略图会陆续出现。一个低优先级线程只处理当前页的任务，翻页会清空旧任务并丢弃迟到的结果。最近 12 张预览图最多约占 5.2 MiB。界面只重绘需要更新的区域。收起窗口后释放缩略图和绘图缓冲区。
+
+本地和在线封面缩小后保存在 `%LOCALAPPDATA%\BreezeWall\PreviewCache-v1.bin`。至多保存 64 张 448×252 像素的缩略图，文件上限约 27.6 MiB。源文件路径、大小或修改时间变化时重新生成。退出程序后可删除此文件，下次打开图库时自动重建。
+
 ## 下载中心
 
 内置 160 条 macOS 航拍和主题壁纸索引，支持分类、搜索、按大小排序、星标收藏和查看已有视频。目录来自 macOS 的 WallpaperAerialsExtension。仓库和安装包只含索引，不含 Apple 的视频和预览图。资源归原权利人所有，链接和可用性可能变化。
@@ -31,7 +39,30 @@ Windows 11 x64 单主屏视频壁纸。程序使用 Win32、GDI+、D3D11 和 Win
 
 [直接查看源码](src/) 或用 GitHub Desktop 登录后克隆此私有仓库。索引及筛选在 `src/catalog.h` 和 `src/catalog.inc`，后台下载在 `src/online.h`，选片界面在 `src/gallery.h`，托盘和暂停逻辑在 `src/main.cpp`，桌面嵌入在 `src/desktop.h`，视频读取和渲染分别在 `src/reader.h` 和 `src/video.h`。
 
-### 首次编译
+### 在 Windows x64 直接编译
+
+在 PowerShell 中进入项目目录，将 `-RuntimeDir` 指向已解压的 1.2.0 运行目录。脚本校验四个原版 FFmpeg 8.1.4 DLL，首次使用时下载并校验 Windows 版 LLVM-MinGW 和对应 FFmpeg 源码。仅使用源码包中的头文件，沿用已编译的 DLL。工具链位于 `build/`，运行目录为 `dist/BreezeWall-1.2.2-local/`。无需全局安装或修改 PATH。
+
+```powershell
+./build.ps1 -RuntimeDir (Join-Path ([Environment]::GetFolderPath('MyVideos')) 'BreezeWall-1.2') -Check
+```
+
+`-Check` 运行目录索引、登录逻辑和遮挡区域测试，并构建独立硬件基准程序。参数依次为片源、帧率档、采样秒数。最后追加 `--covered` 可模拟遮挡节能，测试不修改壁纸或配置。
+
+```powershell
+./build/bench_win.exe 'D:\Movies\sample.mov' 60 8
+./build/bench_win.exe 'D:\Movies\sample.mov' 60 8 --covered
+```
+
+基准使用隐藏的 3840×2160 窗口。输出为播放器向交换链提交的速率、进程 CPU 占整机比例、私有提交量及该进程的 GPU 引擎计数器。无法测量实际桌面显示帧率及合成功耗。不同 GPU 引擎的百分比分别计算，集显共享内存与进程内存可能重叠。
+
+`-Check` 也会编译 `test_panel.exe`。选择一个含至少 30 段本地视频、每段都有同名 JPG 封面的目录。以其中一段视频和独立缓存目录为参数，连续运行两次即可对比首次加载和命中缓存。测试使用屏幕外面板、隐藏的播放窗口和模拟分层子窗口，不连接资源管理器，不改当前壁纸。
+
+```powershell
+./build/test_panel.exe 'D:\Movies\sample.mov' ./build/panel-test
+```
+
+### 在 WSL 或 macOS 从源码构建全部依赖
 
 在 Windows 11 的 WSL 2 中使用 Ubuntu 22.04 或更高版本的 x86_64 环境。也可在已安装命令行开发工具的 Apple Silicon Mac 上构建。仓库不含编译器、视频、个人配置或构建产物。首次运行需要联网下载并校验 LLVM-MinGW 和 FFmpeg 源码。
 
@@ -75,8 +106,10 @@ c++ -std=c++20 src/test_login.cpp -o build/test_login
 
 - 通过 AVFormat 打开 MOV、MP4 中的 H.264 或 HEVC 轨道。只处理视频，不创建音频设备。AVCodec 结合 D3D11VA，使用同一设备的视频处理器输出到 DXGI blt 交换链。硬件解码失败会尝试标准缓冲池和兼容路径。
 - 对分层高帧率 HEVC，在 avcodec_send_packet 前按 NAL 的 temporal_id 筛选完整采样，保留原始 PTS、随机访问点和参数集。常规视频只限制显示帧率。兼容模式采用软件解码，输出限制到 1080p 和 15 帧，源解码仍可能消耗较多 CPU。
-- 前台窗口在主屏最大化或全屏时会暂停。连续遮挡超过 45 秒、锁屏或关屏时释放播放器。恢复时从附近关键帧播放。暂停时没有定时渲染，保留每 800 ms 的窗口状态检查。
+- 自动暂停会合并主屏工作区内可见普通窗口的遮挡范围。多个窗口拼满也可暂停。跳过最小化窗口、其他虚拟桌面的隐藏窗口、工具窗、透明和分层窗口。连续遮挡超过 45 秒、锁屏或关屏时释放播放器。恢复时从附近关键帧播放。暂停时没有定时渲染，保留每 800 ms 的窗口状态检查。
+- 可在托盘菜单单独打开“遮挡节能”。遮挡达到 75% 时硬件输出限至 15 帧，低于 65% 恢复。仅减少画面转换和提交，保留原档位的解码参考帧，避免重新打开视频。自动暂停优先。
+- 缓存 D3D11 解码纹理的分片输入视图，并从下一次等待时间扣除读包和解码耗时。对匹配特征的五层 4K 240 fps HEVC 片源使用 8 个解码表面，紧凑池失败后重试标准硬件缓冲池。
 - 应用分别处理 Windows 11 新版抬升桌面和旧版 WorkerW。依赖 Explorer 未公开的窗口结构，桌面实现变动可能需要调整。参考 https://github.com/lively-community/lively/issues/2074
-- check.sh 仅用于本机的 Apple Silicon 解码测试，需本地同组 11 段 MOV 和 Homebrew FFmpeg 8 开发文件。src/check.cpp 读取完整样本表，src/compare.cpp 对比 30 帧模式与完整解码的 YUV 像素，src/modes.cpp 测试尾部和回绕。未通过 Windows 机器实际测量内存、功耗或硬解。
+- check.sh 仅用于本机的 Apple Silicon 解码测试，需本地同组 11 段 MOV 和 Homebrew FFmpeg 8 开发文件。src/check.cpp 读取完整样本表，src/compare.cpp 对比 30 帧模式与完整解码的 YUV 像素，src/modes.cpp 测试尾部和回绕。Windows 硬解测试见上文。
 - 自启动实机检查应覆盖启用、注销后重新登录、找不到原片、手动打开、关闭自启动及重启后确认不再运行。
 - 在 Windows 上可检查托盘的硬件解码状态，观察任务管理器中 GPU 的 Video Decode 和共享 GPU 内存。测试主屏最大化、回到桌面、Win + L、显示器休眠及资源管理器重启。无程序签名。

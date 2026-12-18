@@ -37,10 +37,10 @@ struct Reader {
     AVCodecContext* dec=nullptr;
     AVPacket* pkt=av_packet_alloc();
     AVFrame* frame=av_frame_alloc();
-    int idx=-1,ls=0,layers=0;
+    int idx=-1,ls=0,layers=0,sourceLayers=0;
     int64_t count=0,kept=0;
     double fps=0, seconds=0;
-    bool drain=false;
+    bool drain=false,compactPool=false;
     Reader()=default;
     Reader(const Reader&)=delete;
     ~Reader(){
@@ -74,15 +74,17 @@ struct Reader {
             dec->get_format=[](AVCodecContext* ctx,const AVPixelFormat* f){
                 for(;*f!=AV_PIX_FMT_NONE;f++)if(*f==AV_PIX_FMT_D3D11){
                     auto self=static_cast<Reader*>(ctx->opaque);
-                    // These 5-layer 4K aerials have a six-picture DPB. Reserve four extra
-                    // surfaces for decoding and display rather than the generic pool of 20.
+                    if(self)self->compactPool=false;
+                    // 5-layer aerials use six pictures at <=60 fps on the tested UHD.
+                    // Leave two extra surfaces. Other streams retain the original sizes.
                     if(self && self->layers && ctx->width==3840 && ctx->height==2160 &&
                         ctx->has_b_frames<=4 && std::abs(self->fps-240)<1){
                         AVBufferRef* pool=nullptr;
                         if(avcodec_get_hw_frames_parameters(ctx,ctx->hw_device_ctx,*f,&pool)>=0){
                             auto params=(AVHWFramesContext*)pool->data;
-                            params->initial_pool_size=10;
-                            if(av_hwframe_ctx_init(pool)>=0)ctx->hw_frames_ctx=pool;
+                            const bool aerial=self->sourceLayers==5 && self->layers<=3 && ctx->has_b_frames==4;
+                            params->initial_pool_size=aerial?8:10;
+                            if(av_hwframe_ctx_init(pool)>=0){ctx->hw_frames_ctx=pool;self->compactPool=true;}
                             else av_buffer_unref(&pool);
                         }
                     }
@@ -99,7 +101,7 @@ struct Reader {
             ls=(ex[21]&3)+1;
             // Apple 239.76/240 fps has 5 layers. Base 15, second 30, third 60.
             if(nt>=4 && nt<=7){
-                layers=nt;
+                sourceLayers=layers=nt;
                 double rate=fps;
                 while(layers>1 && rate>cap+0.5){rate/=2; --layers;}
             }

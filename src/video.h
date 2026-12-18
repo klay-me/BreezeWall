@@ -5,6 +5,7 @@
 #include <wrl/client.h>
 #include <vector>
 #include <memory>
+#include <chrono>
 extern "C" {
 #include <libavutil/hwcontext_d3d11va.h>
 #include <libswscale/swscale.h>
@@ -33,11 +34,15 @@ struct Player {
     ComPtr<ID3D11VideoProcessor> proc;
     ComPtr<ID3D11VideoProcessorOutputView> out;
     ComPtr<ID3D11Texture2D> back,intermediate;
+    // D3D11VA usually hands us slices of a single decoder texture array.
+    // Keep views, never AVFrames, so reference pictures can be reused immediately.
+    ComPtr<ID3D11Texture2D> inputTexture;
+    std::vector<ComPtr<ID3D11VideoProcessorInputView>> inputs;
     SwsContext* scaler=nullptr;
     std::vector<uint8_t> rgb;
     int w,h,softW=0,softH=0,limit;
     unsigned number=0;
-    bool ready=false,smallPool=false;
+    bool ready=false,dimmed=false;
     double start=0,when=0,last=-1,base=0;
     Player(HWND win,int cap):wnd(win),limit(cap){
         RECT rc{};GetClientRect(win,&rc);w=rc.right;h=rc.bottom;
@@ -57,7 +62,6 @@ struct Player {
         }
         if(!r.next())throw std::runtime_error("Empty video");
         if(hw){
-            smallPool=compact && r.layers;
             setupDX();
         }
         // Display first frame immediately, then schedule by original presentation times.
@@ -105,16 +109,29 @@ struct Player {
         color.Nominal_Range=2;
         ctx->VideoProcessorSetOutputColorSpace(vp,&color);
     }
+    ID3D11VideoProcessorInputView* inputView(AVFrame* f){
+        auto texture=reinterpret_cast<ID3D11Texture2D*>(f->data[0]);
+        UINT slice=UINT(uintptr_t(f->data[1]));
+        if(inputTexture.Get()!=texture){
+            inputs.clear();
+            inputTexture=texture;
+        }
+        if(slice>=D3D11_REQ_TEXTURE2D_ARRAY_AXIS_DIMENSION)throw std::runtime_error("Invalid decoder slice");
+        if(inputs.size()<=slice)inputs.resize(slice+1);
+        auto& view=inputs[slice];
+        if(!view){
+            D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC desc{};
+            desc.ViewDimension=D3D11_VPIV_DIMENSION_TEXTURE2D;
+            desc.Texture2D.ArraySlice=slice;
+            dx(d->video_device->CreateVideoProcessorInputView(texture,formats.Get(),&desc,&view),"Input view");
+        }
+        return view.Get();
+    }
     void render(){
         auto f=r.frame;
         if(d){
             if(f->format!=AV_PIX_FMT_D3D11)throw std::runtime_error("Format change");
-            D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC desc{};
-            desc.ViewDimension=D3D11_VPIV_DIMENSION_TEXTURE2D;
-            desc.Texture2D.ArraySlice=UINT(uintptr_t(f->data[1]));
-            ComPtr<ID3D11VideoProcessorInputView> in;
-            dx(d->video_device->CreateVideoProcessorInputView((ID3D11Texture2D*)f->data[0],formats.Get(),&desc,&in),"Input view");
-            D3D11_VIDEO_PROCESSOR_STREAM s{};s.Enable=TRUE;s.pInputSurface=in.Get();
+            D3D11_VIDEO_PROCESSOR_STREAM s{};s.Enable=TRUE;s.pInputSurface=inputView(f);
             dx(d->video_context->VideoProcessorBlt(proc.Get(),out.Get(),number++,1,&s),"Video blit");
             if(intermediate)d->device_context->CopyResource(back.Get(),intermediate.Get());
             dx(swap->Present(0,0),"Present");
@@ -138,19 +155,25 @@ struct Player {
         StretchDIBits(dc,0,0,w,h,a.left,a.top,a.right-a.left,a.bottom-a.top,rgb.data(),&bi,DIB_RGB_COLORS,SRCCOPY);
     }
     void resume(){start=0;}
+    int displayCap() const {return dimmed?std::min(limit,15):limit;}
     // Returns seconds to next wake. Never decode in a busy loop to catch up after sleep.
     double tick(double now){
         if(!start)start=now-(last-base);
         if(!ready){
+            using Clock=std::chrono::steady_clock;
+            const auto before=Clock::now();
+            const double interval=1./displayCap();
             int skipped=0;
             do{
                 if(!r.next()){
                     r.rewindVideo();
                     if(!r.next())throw std::runtime_error("Loop failed");
-                    base=r.seconds;start=now+1./limit;last=base-1;
+                    base=r.seconds;start=now+interval;last=base-1;
                 }
                 if(++skipped>500)throw std::runtime_error("Bad timestamps");
-            }while(r.seconds-last<1./limit-.0006 && r.seconds>=last);
+            }while(r.seconds-last<interval-.0006 && r.seconds>=last);
+            // Packet reads, decoding and seeking are part of the frame budget.
+            now+=std::chrono::duration<double>(Clock::now()-before).count();
             ready=true;
         }
         when=start+r.seconds-base;
