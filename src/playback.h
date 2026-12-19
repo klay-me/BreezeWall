@@ -46,7 +46,10 @@ class Playback {
                 p.dimmed=(state&Reduced)!=0;
                 double wait=p.tick(clockNow());
 #ifdef BREEZE_TESTING
-                if(!p.ready&&p.d)submissions.push_back(clockNow());
+                if(!p.ready&&p.d){
+                    submissions.push_back(clockNow());
+                    mediaTimes.push_back(p.last);
+                }
 #endif
                 if(wait<=0)continue;
                 wait=std::min(wait,.25);
@@ -66,6 +69,7 @@ public:
     std::string failure;
 #ifdef BREEZE_TESTING
     std::vector<double> submissions;
+    std::vector<double> mediaTimes;
 #endif
     Playback(){if(!wake)throw std::runtime_error("Playback event");}
     ~Playback(){stop();CloseHandle(wake);}
@@ -82,7 +86,7 @@ public:
                 if(!createSurface(canvas)){missingDesktop=true;throw std::runtime_error("Explorer");}
                 auto start=[&](bool hw,bool reduced){
                     renderer.reset();
-                    renderer=std::make_unique<Player>(canvas,hw?cap:std::min(15,cap));
+                    renderer=std::make_unique<Player>(canvas,hw?cap:std::min(rates::low,cap));
                     renderer->open(file.c_str(),hw,pos,reduced);
                 };
                 if(soft)start(false,false);

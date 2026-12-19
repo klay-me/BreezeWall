@@ -28,5 +28,10 @@ fi
 if [ ! -f build/win/lib/libavformat.dll.a ] || [ ! -f build/win/lib/libswscale.dll.a ]; then
   bash build-ffmpeg.sh
 fi
+mkdir -p build/nettools
+fetch https://curl.se/download/curl-8.24.0.tar.xz build/nettools/curl-8.24.0.tar.xz fc2186817a3966cc99567da5d7284bcd5ed0538d654a634f666ebeeeebe4b174
+if [ ! -f build/nettools/curl-8.24.0/CMakeLists.txt ]; then
+  tar -xJf build/nettools/curl-8.24.0.tar.xz -C build/nettools
+fi
 bash build.sh
 python3 verify.py

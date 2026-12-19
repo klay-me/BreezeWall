@@ -1,5 +1,5 @@
 #pragma once
-#include <winhttp.h>
+#include "apple_http.h"
 #include <thread>
 #include <mutex>
 #include <condition_variable>
@@ -7,6 +7,7 @@
 #include <array>
 #include <deque>
 #include "catalog.h"
+#include "downloads.h"
 #include <random>
 
 namespace online {
@@ -15,11 +16,10 @@ static fs::path cache,downloads;
 static std::array<fs::path,count> available;
 static std::array<bool,count> stars{};
 static std::vector<int> rows;
-static int category=0,sortBy=0,active=-1;
-static bool browsing=false,applyWhenDone=false;
-static std::atomic<int> progress{0};
-static std::atomic<bool> stop{false},cancel{false};
-static std::thread previews,download;
+static int category=0,sortBy=0;
+static bool browsing=false;
+static std::atomic<bool> stop{false};
+static std::thread previews;
 static std::mutex gate;
 static std::condition_variable wake;
 static std::deque<int> requested;
@@ -55,73 +55,97 @@ static void index(const std::vector<fs::path>& files){
     for(int i=0;i<count;i++)if(available[i].empty()&&matches(dest(i),catalog[i].size))available[i]=dest(i);
 }
 static void filter(){rows=selectRows(category,sortBy,search,stars,available);}
-struct Http {
-    HINTERNET h;
-    Http(HINTERNET h):h(h){}
-    Http(const Http&)=delete;
-    ~Http(){if(h)WinHttpCloseHandle(h);}
-    operator HINTERNET()const{return h;}
+struct Sink {
+    HANDLE file;
+    uint64_t expected;
+    bool picture;
+    unsigned epoch;
+    Transfer* task=nullptr;
+    uint64_t total=0;
+    Result error=Ok;
+    unsigned char signature[12]{};
+    int last=-1;
+    bool cancelled()const{
+        return stop.load()||(picture?generation.load()!=epoch:task&&task->cancel.load());
+    }
+    size_t write(const char* data,size_t n){
+        if(cancelled()){error=Cancelled;return 0;}
+        if(n>expected-total){error=Invalid;return 0;}
+        if(total<sizeof(signature)){
+            memcpy(signature+total,data,std::min<size_t>(n,sizeof(signature)-total));
+            if(total+n>=sizeof(signature)&&(picture?memcmp(signature,"\x89PNG\r\n\x1a\n",8):memcmp(signature+4,"ftyp",4))){
+                error=Invalid;return 0;
+            }
+        }
+        DWORD written=0;
+        if(!WriteFile(file,data,DWORD(n),&written,nullptr)||written!=n){error=Disk;return 0;}
+        total+=n;
+        if(task){
+            int pct=int(total*100/expected);
+            if(pct!=last){
+                task->percent=last=pct;
+                if(mainWin)PostMessageW(mainWin,PROGRESS,task->id,0);
+            }
+        }
+        return n;
+    }
 };
-enum Result{Ok,Cancelled,NoSpace,Network,Invalid,Disk,Busy};
-static Result fetch(int id,bool picture,unsigned epoch=0){
-    auto& a=catalog[id];
-    auto finalPath=picture?thumb(id):dest(id);
-    auto expected=picture?a.pngSize:a.size;
-    auto quit=[&](){return stop.load()||(picture?generation.load()!=epoch:cancel.load());};
-    if(quit())return Cancelled;
+
+// Stream to a sibling file. The final name is never visible mid-transfer.
+template<class Send>
+static Result receive(const fs::path& finalPath,uint64_t expected,bool picture,unsigned epoch,Send transfer,Transfer* task=nullptr){
+    Sink sink{INVALID_HANDLE_VALUE,expected,picture,epoch,task};
+    if(sink.cancelled())return Cancelled;
     if(matches(finalPath,expected))return Ok;
     std::error_code ec;
     fs::create_directories(finalPath.parent_path(),ec);
     if(ec)return Disk;
-    if(fs::exists(finalPath,ec))return Busy;
+    if(!picture&&fs::exists(finalPath,ec))return Busy;
     auto space=fs::space(finalPath.parent_path(),ec);
     if(!ec&&space.available<expected+16*1024*1024)return NoSpace;
-    Http session(WinHttpOpen(L"BreezeWall/1.2",WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,nullptr,nullptr,0));
-    if(!session.h)return Network;
-    WinHttpSetTimeouts(session,5000,7000,7000,12000);
-    Http connection(WinHttpConnect(session,L"sylvan.apple.com",INTERNET_DEFAULT_HTTPS_PORT,0));
-    if(!connection.h)return Network;
-    Http request(WinHttpOpenRequest(connection,L"GET",picture?a.image:a.video,nullptr,nullptr,nullptr,WINHTTP_FLAG_SECURE));
-    if(!request.h)return Network;
-    DWORD flags=WINHTTP_DISABLE_REDIRECTS|WINHTTP_DISABLE_COOKIES;
-    if(!WinHttpSetOption(request,WINHTTP_OPTION_DISABLE_FEATURE,&flags,sizeof(flags)))return Network;
-    if(!WinHttpSendRequest(request,nullptr,0,nullptr,0,0,0)||!WinHttpReceiveResponse(request,nullptr))return Network;
-    DWORD code=0,sz=sizeof(code);
-    if(!WinHttpQueryHeaders(request,WINHTTP_QUERY_STATUS_CODE|WINHTTP_QUERY_FLAG_NUMBER,nullptr,&code,&sz,nullptr)||code!=200)return Network;
-    wchar_t len[48]{};sz=sizeof(len);
-    if(WinHttpQueryHeaders(request,WINHTTP_QUERY_CONTENT_LENGTH,nullptr,len,&sz,nullptr)&&_wcstoui64(len,nullptr,10)!=expected)return Invalid;
-    if(quit())return Cancelled;
-    // Never overwrite an existing video. Publish the result only after a complete download.
     struct Partial {
-        fs::path path; HANDLE file=INVALID_HANDLE_VALUE;
-        ~Partial(){if(file!=INVALID_HANDLE_VALUE){CloseHandle(file);DeleteFileW(path.c_str());}}
-    } part{finalPath.wstring()+L"."+std::to_wstring(GetCurrentProcessId())+L".part"};
-    std::vector<unsigned char> buf(128*1024);
+        fs::path path;
+        HANDLE file;
+        ~Partial(){
+            if(file!=INVALID_HANDLE_VALUE){CloseHandle(file);DeleteFileW(path.c_str());}
+        }
+    } part{finalPath.wstring()+L"."+std::to_wstring(GetCurrentProcessId())+L".part",INVALID_HANDLE_VALUE};
     part.file=CreateFileW(part.path.c_str(),GENERIC_WRITE,0,nullptr,CREATE_NEW,FILE_ATTRIBUTE_NORMAL|FILE_FLAG_SEQUENTIAL_SCAN,nullptr);
     if(part.file==INVALID_HANDLE_VALUE)return Disk;
-    uint64_t total=0;int last=-1;unsigned char signature[12]{};
-    while(!quit()){
-        DWORD n=0;
-        if(!WinHttpReadData(request,buf.data(),DWORD(buf.size()),&n))return Network;
-        if(!n)break;
-        if(total+n>expected)return Invalid;
-        if(total<12)memcpy(signature+total,buf.data(),std::min<uint64_t>(n,12-total));
-        DWORD written=0;
-        if(!WriteFile(part.file,buf.data(),n,&written,nullptr)||written!=n)return Disk;
-        total+=n;
-        if(!picture){
-            int pct=int(total*100/expected);
-            if(pct!=last){progress=last=pct;PostMessageW(mainWin,PROGRESS,0,0);}
-        }
-    }
-    if(quit())return Cancelled;
-    if(total!=expected||total<12)return Invalid;
-    if(picture?memcmp(signature,"\x89PNG\r\n\x1a\n",8)!=0:memcmp(signature+4,"ftyp",4)!=0)return Invalid;
-    if(!FlushFileBuffers(part.file))return Disk;
+    sink.file=part.file;
+    auto result=transfer(sink);
+    if(sink.cancelled())return Cancelled;
+    if(sink.error!=Ok)return sink.error;
+    if(result!=Ok)return result;
+    if(sink.total!=expected||sink.total<sizeof(sink.signature))return Invalid;
+    if(!picture&&!FlushFileBuffers(part.file))return Disk;
+    if(sink.cancelled())return Cancelled;
     CloseHandle(part.file);part.file=INVALID_HANDLE_VALUE;
-    if(!MoveFileW(part.path.c_str(),finalPath.c_str())){DeleteFileW(part.path.c_str());return Disk;}
+    // Only a broken thumbnail cache entry may be replaced, never a user's movie.
+    if(!MoveFileExW(part.path.c_str(),finalPath.c_str(),picture?MOVEFILE_REPLACE_EXISTING:0)){
+        DeleteFileW(part.path.c_str());return Disk;
+    }
     return Ok;
 }
+static Result response(CURLcode result,long status,long wanted=200){
+    if(result==CURLE_PEER_FAILED_VERIFICATION||result==CURLE_SSL_CACERT_BADFILE||
+       result==CURLE_SSL_ISSUER_ERROR)return Certificate;
+    if(result==CURLE_FILESIZE_EXCEEDED)return Invalid;
+    return result==CURLE_OK&&status==wanted?Ok:Network;
+}
+static Result fetch(apple::Session& session,int id,bool picture,unsigned epoch=0,Transfer* task=nullptr){
+    auto& a=catalog[id];
+    return receive(picture?thumb(id):dest(id),picture?a.pngSize:a.size,picture,epoch,[&](Sink& sink){
+        long status=0;
+        auto result=session.get(picture?a.image:a.video,sink,status);
+        return response(result,status);
+    },task);
+}
+static DownloadQueue queue([](apple::Session& session,Transfer& task){
+    return fetch(session,task.id,false,0,&task);
+},[](int id,Result result){
+    if(!stop)PostMessageW(mainWin,COMPLETE,id,result);
+});
 static void clearRequests(){
     std::lock_guard<std::mutex> lock(gate);
     ++generation;requested.clear();
@@ -137,14 +161,19 @@ static void requestPage(int page,HasPoster hasPoster){
     }
     if(pending.empty())return;
     if(!previews.joinable())previews=std::thread([]{
+        SetThreadPriority(GetCurrentThread(),THREAD_PRIORITY_BELOW_NORMAL);
+        apple::Session session;
         for(;;){
             std::unique_lock<std::mutex> lock(gate);
-            wake.wait(lock,[]{return stop||!requested.empty();});
+            if(requested.empty()){
+                lock.unlock();session.close();lock.lock();
+                wake.wait(lock,[]{return stop||!requested.empty();});
+            }
             if(stop)return;
             int id=requested.front();requested.pop_front();unsigned gen=generation;
             lock.unlock();
             Result result=Network;
-            try{result=fetch(id,true,gen);}catch(...){}
+            try{result=fetch(session,id,true,gen);}catch(...){}
             if(!stop&&gen==generation)PostMessageW(mainWin,IMAGE,id,result);
         }
     });
@@ -152,18 +181,10 @@ static void requestPage(int page,HasPoster hasPoster){
     requested.swap(pending);
     wake.notify_one();
 }
-static void start(int id){
-    active=id;progress=0;cancel=false;applyWhenDone=true;
-    download=std::thread([id]{
-        Result result=Network;
-        try{result=fetch(id,false);}catch(...){}
-        if(!stop)PostMessageW(mainWin,COMPLETE,id,result);
-    });
-}
 static void finish(){
-    stop=true;cancel=true;clearRequests();wake.notify_all();
+    stop=true;clearRequests();wake.notify_all();
+    queue.finish();
     if(previews.joinable())previews.join();
-    if(download.joinable())download.join();
     if(editFont)DeleteObject(editFont);
 }
 }

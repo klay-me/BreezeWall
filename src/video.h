@@ -11,6 +11,14 @@ extern "C" {
 #include <libswscale/swscale.h>
 }
 using Microsoft::WRL::ComPtr;
+namespace rates {
+inline constexpr int options[]={30,60,90,120};
+inline constexpr int low=options[0],normal=options[1];
+static inline int saved(const std::wstring& value){
+    for(int rate:options)if(value==std::to_wstring(rate))return rate;
+    return normal;
+}
+}
 inline void dx(HRESULT r,const char* what) {
     if(FAILED(r)){char buf[128];snprintf(buf,sizeof buf,"%s [%08lX]",what,(unsigned long)r);throw std::runtime_error(buf);}
 }
@@ -44,6 +52,7 @@ struct Player {
     unsigned number=0;
     bool ready=false,dimmed=false;
     double start=0,when=0,last=-1,base=0;
+    double presented=0,scheduled=0;
     Player(HWND win,int cap):wnd(win),limit(cap){
         RECT rc{};GetClientRect(win,&rc);w=rc.right;h=rc.bottom;
         if(w<1||h<1)throw std::runtime_error("Empty desktop");
@@ -65,7 +74,7 @@ struct Player {
             setupDX();
         }
         // Display first frame immediately, then schedule by original presentation times.
-        base=r.seconds;render();last=base;ready=false;
+        base=r.seconds;render();last=presented=scheduled=base;ready=false;
     }
     void setupDX(){
         auto f=r.frame;
@@ -136,7 +145,10 @@ struct Player {
             if(intermediate)d->device_context->CopyResource(back.Get(),intermediate.Get());
             dx(swap->Present(0,0),"Present");
         }else{
-            double k=std::min({1.,1920./f->width,1080./f->height});
+            // On a 4K display the fallback should not shrink a 4K movie to
+            // 1080p and then stretch it back. Frame pacing is independent.
+            const double fit=std::max(double(w)/f->width,double(h)/f->height);
+            double k=std::min({1.,fit,3840./f->width,2160./f->height});
             softW=int(f->width*k)&~1;softH=int(f->height*k)&~1;
             if(!softW||!softH)throw std::runtime_error("Bad source");
             scaler=sws_getCachedContext(scaler,f->width,f->height,(AVPixelFormat)f->format,softW,softH,AV_PIX_FMT_BGRA,SWS_FAST_BILINEAR,nullptr,nullptr,nullptr);
@@ -155,31 +167,41 @@ struct Player {
         StretchDIBits(dc,0,0,w,h,a.left,a.top,a.right-a.left,a.bottom-a.top,rgb.data(),&bi,DIB_RGB_COLORS,SRCCOPY);
     }
     void resume(){start=0;}
-    int displayCap() const {return dimmed?std::min(limit,15):limit;}
+    int displayCap() const {return dimmed?std::min(limit,rates::low):limit;}
     // Returns seconds to next wake. Never decode in a busy loop to catch up after sleep.
     double tick(double now){
-        if(!start)start=now-(last-base);
+        if(!start)start=now-(presented-base);
         if(!ready){
             using Clock=std::chrono::steady_clock;
             const auto before=Clock::now();
-            const double interval=1./displayCap();
+            const int cap=displayCap();
+            const double interval=1./cap;
+            // For a non-integral ratio (notably 119.88 -> 90), accumulate
+            // presentation deadlines independently of the chosen source PTS.
+            // Pick the nearest real frame and keep the original media speed.
+            const double decoded=r.decodedRate();
+            const bool sample=decoded>cap+.5;
+            const double halfStep=.5/decoded;
+            const double target=presented+interval;
             int skipped=0;
             do{
                 if(!r.next()){
                     r.rewindVideo();
                     if(!r.next())throw std::runtime_error("Loop failed");
-                    base=r.seconds;start=now+interval;last=base-1;
+                    base=r.seconds;start=now+interval;last=base-1;scheduled=base;
+                    break;
                 }
                 if(++skipped>500)throw std::runtime_error("Bad timestamps");
-            }while(r.seconds-last<interval-.0006 && r.seconds>=last);
+                scheduled=sample&&std::abs(r.seconds-target)<=halfStep+.0001?target:r.seconds;
+            }while(r.seconds>=last && (sample?r.seconds<target-halfStep-.0001:r.seconds-last<interval-.0006));
             // Packet reads, decoding and seeking are part of the frame budget.
             now+=std::chrono::duration<double>(Clock::now()-before).count();
             ready=true;
         }
-        when=start+r.seconds-base;
+        when=start+scheduled-base;
         if(now<when-.0003)return when-now;
         if(now-when>.12)start+=now-when;
-        render();last=r.seconds;ready=false;
+        render();last=r.seconds;presented=scheduled;ready=false;
         return 0;
     }
 };

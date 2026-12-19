@@ -1,6 +1,13 @@
-BreezeWall uses FFmpeg 8.1.4 shared libraries under the GNU LGPL v2.1 or later.
+﻿BreezeWall uses FFmpeg 8.1.4 shared libraries under the GNU LGPL v2.1 or later.
 Copyright (c) the FFmpeg developers. https://ffmpeg.org/
-No changes were made to the FFmpeg sources. Network support in FFmpeg is disabled. BreezeWall uses Windows WinHTTP separately for user-selected downloads and previews.
-The corresponding source archive and build scripts are included in the accompanying BreezeWall-Source.zip or versioned BreezeWall-1.1-Source.zip.
+No changes were made to the FFmpeg sources. Network support in FFmpeg is disabled.
+The corresponding source archive and build scripts are included in the accompanying BreezeWall-Source.zip.
 The DLLs are replaceable. Modification for personal use and reverse engineering for debugging modifications to the libraries are permitted.
 LLVM-MinGW and libc++ notices are in LLVM.txt.
+
+BreezeWall statically links libcurl 8.24.0 for HTTPS previews and downloads.
+The curl license is in curl.txt. https://curl.se/
+Windows provides Schannel TLS and WinHTTP proxy discovery.
+The Apple Inc. Root Certificate is embedded for sylvan.apple.com only.
+https://support.apple.com/en-gb/103252
+https://github.com/apple-oss-distributions/security_certificates/blob/main/certificates/roots/B0B1730ECBC7FF4505142C49F1295E6EDA6BCAED7E2C68C5BE91B5A11001F024.cer

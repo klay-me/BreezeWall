@@ -8,7 +8,8 @@ static float scale=1;
 static int page=0,hover=-1;
 static fs::path current,folder;
 static std::vector<fs::path> list;
-static int cap=30;
+static int cap=rates::normal;
+static constexpr int rateX=78,rateWidth=44;
 static bool adaptive=false;
 static bool manual=false,autoPause=true,locked=false,monitorOff=false,forcedSoft=false,covered=false;
 static std::unique_ptr<Playback> player;
@@ -17,8 +18,8 @@ static S runtimeText(){
     if(manual)return L"已暂停";
     if(locked||monitorOff||covered)return L"后台暂停";
     if(!player)return L"尚未播放";
-    if(player->dimmed)return L"硬件解码  ·  遮挡节能 15 帧";
-    return player->hardware?L"硬件解码  ·  D3D11":L"软件解码  ·  兼容模式";
+    if(player->dimmed)return L"硬件解码  ·  遮挡节能 30 帧";
+    return player->hardware?L"硬件解码  ·  D3D11":L"软件解码  ·  兼容模式 30 帧";
 }
 static void clearImages(bool releaseMemory=false);
 static bool movie(const fs::path& p){
@@ -66,11 +67,15 @@ static void discover(){
 static int itemCount(){return int(online::browsing?online::rows.size():list.size());}
 static fs::path posterFor(const fs::path& moviePath){
     if(moviePath.empty())return {};
-    auto fn=moviePath.stem().wstring()+L".jpg";
-    auto dir=moviePath.parent_path();
-    auto file=dir.parent_path()/L"静态图片"/fn;
-    if(!existsFile(file))file=dir/fn;
-    return file;
+    auto dir=moviePath.parent_path(),stem=moviePath.stem();
+    for(const auto& parent:{dir.parent_path()/L"静态图片",dir}){
+        for(auto ext:{L".jpg",L".jpeg",L".png"}){
+            auto file=parent/stem;
+            file+=ext;
+            if(existsFile(file))return file;
+        }
+    }
+    return {};
 }
 #include "posters.h"
 // Draw at a stable origin, even for small damage rectangles. Reuse one
@@ -149,7 +154,7 @@ static int hit(int x,int y){
             if(x>=574&&x<714)return 33;
         }
     }
-    if(active>=0&&y>=113&&y<143&&x>=636&&x<714)return 34;
+    if(!queue.empty()&&y>=113&&y<143&&x>=612&&x<714)return 34;
     for(int i=0;i<6&&page*6+i<itemCount();i++){
         int a=26+(i%3)*234,b=150+(i/3)*167;
         if(x>=a&&x<a+220&&y>=b&&y<b+154){
@@ -158,7 +163,7 @@ static int hit(int x,int y){
         }
     }
     if(y>=497&&y<538){
-        if(x>=86&&x<248)return 20+(x-86)/54;
+        if(x>=rateX&&x<rateX+rateWidth*int(std::size(rates::options)))return 20+(x-rateX)/rateWidth;
         if(x>=264&&x<380)return 24;
         if(x>=396&&x<504)return 25;
         if(x>=570&&x<608 &&page>0)return 11;
@@ -171,7 +176,14 @@ static int minutes=0;
 static double nextChange=0;
 static bool shuffle=false;
 static S infoLine;
-static std::array<bool,online::count> failedPreview{};
+static std::array<online::Result,online::count> failedPreview{};
+static S taskLabel(int id){
+    if(auto job=online::queue.current(id)){
+        if(job->cancel)return L"取消中…";
+        return L"下载中  "+std::to_wstring(job->percent.load())+L"%";
+    }
+    return L"等待下载";
+}
 static void gallery(HDC dc,RECT dirty){
     RECT rc{};
     if(!GetClientRect(mainWin,&rc)||!IntersectRect(&dirty,&dirty,&rc))return;
@@ -232,11 +244,12 @@ static void gallery(HDC dc,RECT dirty){
         label(login::caption(),314,77,248,34,13,login::state==login::State::On?mint:ink,true);
         box(574,77,140,34,9,hover==33?hot:card);label(L"打开下载文件夹",574,77,140,34,13,ink,true);
     }
-    if(active>=0){
-        int pct=progress;
-        label(S(catalog[active].title)+L"   ·   "+std::to_wstring(pct)+L"%",25,113,270,30,13,mint);
-        box(306,126,320,5,2,hot);if(pct>0)box(306,126,std::max(5,pct*320/100),5,2,mint);
-        label(cancel?L"取消中":L"取消下载",637,113,77,30,13,0xffffcb98,true);
+    if(!queue.empty()){
+        label(L"下载中  "+std::to_wstring(queue.running())+L"    ·    排队  "+std::to_wstring(queue.waiting()),
+              25,113,159,30,13,mint);
+        label(infoLine.empty()?L"点击任务可单独取消":infoLine,186,113,420,30,12,muted);
+        box(612,115,102,26,8,hover==34?hot:card);
+        label(L"查看任务  ▾",612,113,102,30,13,mint,true);
     }else{
         S msg=browsing?L"点击下载并应用   ·   星标收藏   ·   右侧可搜索":L"点击应用   ·   滚轮翻页   ·   右键托盘图标管理播放";
         label(infoLine.empty()?msg:infoLine,25,113,587,30,12,infoLine.empty()?muted:mint);
@@ -263,7 +276,8 @@ static void gallery(HDC dc,RECT dirty){
             auto state=g.Save();
             g.SetClip(&clip,G::CombineModeIntersect);g.DrawImage(img,x,y-2,220,124);g.Restore(state);
         }else if(browsing){
-            label(failedPreview[id]?L"预览暂不可用":L"加载预览中…",x,y,220,118,13,muted,true);
+            label(failedPreview[id]==Certificate?L"证书验证失败":
+                failedPreview[id]!=Ok?L"预览暂不可用":L"加载预览中…",x,y,220,118,13,muted,true);
         }else label(L"▶",x,y,220,118,28,mint,true);
         label(browsing?S(catalog[id].title):p.stem().wstring(),x+9,y+119,browsing?133:198,34,14,on?mint:ink);
         if(browsing){
@@ -273,20 +287,27 @@ static void gallery(HDC dc,RECT dirty){
         }
         if(on||hover==i||browsing){
             S tag=on?L"已选择":L"应用";
-            if(browsing&&!on)tag=id==active?L"下载中":p.empty()?L"↓ 下载":L"本地可用";
-            box(x+8,y+8,72,26,8,0xdf10212a);label(tag,x+8,y+8,72,26,12,mint,true);
+            const bool busy=browsing&&queue.contains(id);
+            if(busy)tag=taskLabel(id);
+            else if(browsing&&!on)tag=p.empty()?L"↓ 下载":L"本地可用";
+            int width=busy?108:72;
+            box(x+8,y+8,width,26,8,0xdf10212a);label(tag,x+8,y+8,width,26,12,mint,true);
+            if(busy&&hover==i){
+                box(x+8,y+81,86,28,8,0xee10212a);
+                label(L"取消任务",x+8,y+81,86,28,12,0xffffcb98,true);
+            }
         }
     }
-    box(86,433,162,40,11,card);
-    for(int i=0;i<3;i++){
-        int n=15<<i,x=86+i*54;
-        if(cap==n||hover==20+i)box(x+3,436,48,34,8,cap==n?mint:hot);
-        label(std::to_wstring(n),x,433,54,40,14,cap==n?0xff112b36:ink,true,true);
+    box(rateX,433,rateWidth*int(std::size(rates::options)),40,11,card);
+    for(int i=0;i<int(std::size(rates::options));i++){
+        int n=rates::options[i],x=rateX+i*rateWidth;
+        if(cap==n||hover==20+i)box(x+2,436,rateWidth-4,34,8,cap==n?mint:hot);
+        label(std::to_wstring(n),x,433,rateWidth,40,14,cap==n?0xff112b36:ink,true,true);
     }
     box(264,433,116,40,10,hover==24?hot:card);
     label(autoPause?L"自动暂停  开":L"自动暂停  关",264,433,116,40,13,autoPause?mint:muted,true);
     box(396,433,108,40,10,hover==25?hot:card);label(manual?L"继续播放":L"暂停播放",396,433,108,40,13,ink,true);
-    label(L"帧 / 秒",22,433,57,40,12,muted,true);
+    label(L"帧 / 秒",21,433,51,40,12,muted,true);
     box(570,433,38,40,10,hover==11?hot:card);box(675,433,39,40,10,hover==12?hot:card);
     label(L"‹",570,431,38,40,22,page?ink:muted,true);label(L"›",675,431,39,40,22,(page+1)*6<itemCount()?ink:muted,true);
     label(std::to_wstring(page+1)+L" / "+std::to_wstring(std::max(1,int(itemCount()+5)/6)),608,433,67,40,13,muted,true);

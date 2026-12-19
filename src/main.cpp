@@ -4,6 +4,7 @@
 #include "desktop.h"
 #include "playback.h"
 #include "gallery.h"
+#include "still.h"
 #include <windowsx.h>
 #include <dbt.h>
 #include <commctrl.h>
@@ -14,7 +15,8 @@ static const wchar_t panelClass[]=L"BreezeWall.Panel.1";
 static UINT taskbar=0;
 static NOTIFYICONDATAW tray{};
 static bool quitting=false,changing=false,retry=false,registered=false,first=true;
-static double idleAt=0,position=0;
+static bool needsStill=true;
+static double position=0;
 static HPOWERNOTIFY powerNotify=nullptr;
 static HICON icon=nullptr;
 static void refresh(){
@@ -32,6 +34,7 @@ static void addTray(){
 }
 static void loadPage(){
     clearImages();hover=-1;
+    failedPreview.fill(online::Ok);
     if(IsWindowVisible(mainWin)){
         for(int i=0;i<6;i++)requestPoster(i);
         try{online::requestPage(page,[](const auto& p){return !p.empty()&&existsFile(posterFor(p));});}
@@ -71,6 +74,18 @@ static void notice(const S& s){
     wcscpy_s(data.szInfoTitle,L"微澜  BreezeWall");wcsncpy_s(data.szInfo,s.c_str(),_TRUNCATE);
     Shell_NotifyIconW(NIM_MODIFY,&data);
 }
+static void stillFailed(){
+    infoLine=L"静态壁纸同步失败，动态播放不受影响。可重新选择视频重试。";
+    if(IsWindowVisible(mainWin))refresh();else notice(infoLine);
+}
+static void syncStill(still::Queue& queue=still::queue){
+    if(!needsStill)return;
+    needsStill=false;
+    try{
+        if(queue.submit(mainWin,current,ini.parent_path()/L"Static"))return;
+    }catch(const std::exception&){}
+    stillFailed();
+}
 static void release(){
     if(player)position=player->stop();
     player.reset();
@@ -109,6 +124,9 @@ static bool launch(bool software=false,bool compact=true){
         manual=true;refresh();report(error);
         changing=false;return false;
     }
+    // Only a successful first frame commits a selection. Reopening the
+    // renderer after sleep, a DPI change or a cap change is not a new choice.
+    syncStill();
     changing=false;refresh();return true;
 }
 static void playbackEnded(){
@@ -125,10 +143,11 @@ static void playbackEnded(){
 }
 static void choose(const fs::path& p){
     if(changing||!movie(p))return;
-    online::applyWhenDone=false;
+    online::queue.forgetChoice();
     nextChange=clockNow()+minutes*60;
     fs::path selected=p;
-    release();position=0;manual=false;covered=false;idleAt=0;current=selected;
+    release();position=0;manual=false;current=selected;
+    needsStill=true;infoLine.clear();
     if(current.parent_path()!=online::downloads){
         save(L"LocalFolder",current.parent_path().wstring());
         if(current.parent_path()!=folder)scan(current.parent_path());
@@ -141,31 +160,49 @@ static void choose(const fs::path& p){
         if(first){notice(L"壁纸已应用。单击托盘图标选片，右键可暂停或退出。");first=false;}
     }
 }
+// Native dialogs run a nested message loop. Defer a completed selection until
+// the user finishes deciding whether to replace it with a newer one.
+static bool picking=false;
+static bool applyDownload(){
+    if(picking||quitting)return false;
+    int id=online::queue.takeChoice();
+    if(id<0||changing||locked||monitorOff)return false;
+    choose(online::available[id]);return true;
+}
 static void browse(){
     wchar_t path[4096]={};
     OPENFILENAMEW o{sizeof(o)};o.hwndOwner=mainWin;o.lpstrFile=path;o.nMaxFile=4096;
     o.lpstrFilter=L"本地视频  ·  MOV / MP4 / M4V\0*.mov;*.mp4;*.m4v\0\0";
     o.Flags=OFN_FILEMUSTEXIST|OFN_PATHMUSTEXIST|OFN_NOCHANGEDIR|OFN_EXPLORER;
     o.lpstrInitialDir=folder.c_str();
-    if(GetOpenFileNameW(&o))choose(path);
+    picking=true;
+    BOOL picked=GetOpenFileNameW(&o);
+    picking=false;
+    if(picked)choose(path);
+    else applyDownload();
+}
+static void applyCoverage(int percent){
+    bool before=covered,slow=player&&player->dimmed;
+    const bool canReduce=adaptive&&cap>rates::low;
+    covered=autoPause&&percent==100;
+    if(before!=covered){
+        // F11 can change coverage without changing the foreground HWND.
+        if(mainWin)SetTimer(mainWin,1,covered?160:800,nullptr);
+        if(before&&minutes&&nextChange<=clockNow())nextChange=clockNow()+minutes*60;
+    }
+    // Keep the canvas, its last presented frame and the decoder position for
+    // any duration of ordinary occlusion. A paused renderer sleeps on an event.
+    if(locked||monitorOff){
+        if(player){release();refresh();}
+    }else if(!manual&&!retry&&!player&&clockNow()>=login::restore.next)launch();
+    if(player)player->control(hold()||retry,canReduce&&reduceRefresh(percent,slow));
+    if(before!=covered||slow!=bool(player&&player->dimmed))refresh();
 }
 static void updatePause(){
     if(changing||current.empty()||quitting)return;
-    bool before=covered,slow=player&&player->dimmed;
-    const bool canReduce=adaptive&&cap>15;
-    const int percent=(autoPause||canReduce)&&!locked&&!monitorOff?desktopCoverage(canReduce):0;
-    covered=autoPause&&percent==100;
-    if(hold()){
-        if(!idleAt)idleAt=clockNow();
-        if(player && (locked||monitorOff||(covered && clockNow()-idleAt>45))){
-            release();refresh();
-        }
-    }else{
-        idleAt=0;
-        if(!retry&&!player && clockNow()>=login::restore.next)launch();
-    }
-    if(player)player->control(hold()||retry,canReduce&&reduceRefresh(percent,slow));
-    if(before!=covered||slow!=bool(player&&player->dimmed))refresh();
+    const bool canReduce=adaptive&&cap>rates::low;
+    const bool check=(autoPause||canReduce)&&!locked&&!monitorOff;
+    applyCoverage(check?desktopCoverage(canReduce):0);
 }
 static void turnPage(int dir){
     int n=std::clamp(page+dir,0,std::max(0,(itemCount()-1)/6));
@@ -173,7 +210,7 @@ static void turnPage(int dir){
 }
 static void restart(){
     if(current.empty()){show();return;}
-    release();manual=false;covered=false;idleAt=0;
+    release();manual=false;
     launch();
 }
 static void advance(){
@@ -204,38 +241,76 @@ static void rotation(){
         save(L"Minutes",std::to_wstring(minutes));
     }
 }
+static void cancelDownload(int id){
+    using namespace online;
+    if(!queue.contains(id))return;
+    auto job=queue.current(id);
+    if(job&&job->cancel)return;
+    S question=S(L"取消「")+catalog[id].title+L"」的下载？";
+    if(job)question+=L"\n\n未完成的文件将被删除。";
+    picking=true;
+    int answer=MessageBoxW(mainWin,question.c_str(),L"微澜 · 下载中心",MB_YESNO|MB_ICONQUESTION|MB_DEFBUTTON2);
+    picking=false;
+    if(answer==IDYES&&queue.cancel(id))
+        infoLine=S(job?L"正在取消   ·   ":L"已移出队列   ·   ")+catalog[id].title;
+    applyDownload();
+}
+static void taskMenu(){
+    using namespace online;
+    HMENU menu=CreatePopupMenu();
+    if(!menu)return;
+    AppendMenuW(menu,MF_STRING|MF_GRAYED,0,L"选择任务即可取消下载");
+    AppendMenuW(menu,MF_SEPARATOR,0,nullptr);
+    for(int id:queue.items()){
+        S line=S(catalog[id].title)+L"\t"+taskLabel(id);
+        AppendMenuW(menu,MF_STRING,id+1,line.c_str());
+    }
+    POINT pt{LONG(612*scale),LONG(143*scale)};
+    ClientToScreen(mainWin,&pt);
+    picking=true;
+    int selected=TrackPopupMenu(menu,TPM_RETURNCMD|TPM_NONOTIFY,pt.x,pt.y,0,mainWin,nullptr);
+    picking=false;
+    DestroyMenu(menu);
+    if(selected)cancelDownload(selected-1);
+    applyDownload();
+}
 static void pickOnline(int id){
     using namespace online;
+    if(queue.contains(id)){cancelDownload(id);return;}
     auto file=available[id];
     if(!file.empty()&&matches(file,catalog[id].size)){choose(file);return;}
-    if(active>=0){notice(L"已有视频正在下载，可先取消或等待完成。");return;}
     auto& a=catalog[id];
-    S ask=S(L"下载并应用「")+a.title+L"」？\n\n"+
+    S ask=S(queue.running()==DownloadQueue::limit?L"加入下载队列「":L"下载并应用「")+a.title+L"」？\n\n"+
         std::to_wstring((a.size+500000)/1000000)+L" MB   ·   苹果原版 MOV\n保存到 "+downloads.wstring();
-    if(MessageBoxW(mainWin,ask.c_str(),L"微澜 · 下载中心",MB_YESNO|MB_ICONQUESTION)==IDYES){
-        try{start(id);infoLine.clear();}
-        catch(...){active=-1;report(L"无法启动下载，请稍后重试。");}
+    if(!queue.empty())ask+=L"\n\n只自动应用最后选择的壁纸，其他视频仅保存到本地。";
+    picking=true;
+    int answer=MessageBoxW(mainWin,ask.c_str(),L"微澜 · 下载中心",MB_YESNO|MB_ICONQUESTION);
+    picking=false;
+    if(answer==IDYES&&!quitting){
+        try{if(queue.add(id))infoLine.clear();}
+        catch(...){report(L"无法启动下载，请稍后重试。");}
     }
+    applyDownload();
 }
-static void downloaded(int id,int result){
+static void downloaded(int id,online::Result result){
     using namespace online;
-    if(download.joinable())download.join();
-    active=-1;
+    if(quitting||!queue.complete(id,result))return;
     if(result==Ok){
         infoLine=S(L"已保存   ·   ")+catalog[id].title;
         available[id]=dest(id);
         if(std::find(list.begin(),list.end(),available[id])==list.end())list.push_back(available[id]);
-        if(applyWhenDone&&!cancel&&!changing&&!locked&&!monitorOff){
-            choose(available[id]);return;
-        }
+        if(applyDownload())return;
         if(browsing&&category==7)filterPage();
         else if(!browsing&&IsWindowVisible(mainWin))loadPage();
     }else if(result==Cancelled)infoLine=L"已取消下载";
     else if(result==NoSpace)infoLine=L"磁盘空间不足，请释放空间后重试";
     else if(result==Invalid)infoLine=L"原片大小或格式与目录不符，已停止下载";
     else if(result==Busy)infoLine=L"下载目录已有同名文件，请先检查该文件";
+    else if(result==Certificate)infoLine=L"苹果服务器证书验证失败，已停止下载";
     else infoLine=result==Disk?L"保存失败，请检查下载目录权限和剩余空间":L"连接苹果服务器失败，检查网络后再点击重试";
-    if(!IsWindowVisible(mainWin))notice(infoLine);refresh();
+    if(result!=Ok)infoLine=S(catalog[id].title)+L"   ·   "+infoLine;
+    if(!IsWindowVisible(mainWin)&&(result!=Ok||queue.empty()))notice(infoLine);
+    refresh();
 }
 static void toggleStartup(){
     if(!login::toggle()){
@@ -257,8 +332,9 @@ static void action(int id){
     }
     else if(id==10)browse();
     else if(id==11||id==12)turnPage(id==11?-1:1);
-    else if(id>=20&&id<=22){
-        cap=15<<(id-20);save(L"Cap",std::to_wstring(cap));
+    else if(id>=20&&id<20+int(std::size(rates::options))){
+        if(cap==rates::options[id-20])return;
+        cap=rates::options[id-20];save(L"Cap",std::to_wstring(cap));
         if(!current.empty())restart();
     }else if(id==24){autoPause=!autoPause;save(L"AutoPause",autoPause?L"1":L"0");updatePause();}
     else if(id==25){
@@ -278,7 +354,7 @@ static void action(int id){
         std::error_code ec;fs::create_directories(online::downloads,ec);
         if(ec||INT_PTR(ShellExecuteW(mainWin,L"open",online::downloads.c_str(),nullptr,nullptr,SW_SHOWNORMAL))<=32)
             report(L"无法打开下载文件夹");
-    }else if(id==34&&online::active>=0){online::cancel=true;online::applyWhenDone=false;}
+    }else if(id==34&&!online::queue.empty())taskMenu();
     else if(id>=40&&id<48){
         online::category=id-40;infoLine.clear();filterPage();
     }else if(id==49){online::sortBy=(online::sortBy+1)%3;filterPage();}
@@ -297,13 +373,16 @@ static void popup(){
     auto sep=[&](){AppendMenuW(m,MF_SEPARATOR,0,nullptr);};
     item(0,L"微澜   ·   "+runtimeText());sep();item(26,L"壁纸库");item(35,L"下载中心");item(10,L"打开本地视频…");
     item(30,L"下一张");item(25,manual?L"继续播放":L"暂停播放");sep();
-    item(20,L"15 帧 / 秒     省电",cap==15);item(21,L"30 帧 / 秒     均衡",cap==30);
-    item(22,L"60 帧 / 秒     流畅",cap==60);sep();
+    for(int i=0;i<int(std::size(rates::options));i++){
+        int rate=rates::options[i];
+        item(20+i,std::to_wstring(rate)+L" 帧 / 秒"+(rate==rates::normal?L"     默认":L""),cap==rate);
+    }
+    sep();
     item(24,L"桌面完全被遮挡时暂停",autoPause);
-    item(37,L"遮挡节能（遮住 75% 时降至 15 帧）",adaptive);
+    item(37,L"遮挡节能（遮住 75% 时降至 30 帧）",adaptive);
     item(36,login::caption(),login::state==login::State::On);
     item(28,L"兼容模式（软件解码）",forcedSoft);
-    item(27,L"重新连接桌面");sep();item(29,L"退出并恢复原壁纸");
+    item(27,L"重新连接桌面");sep();item(29,L"退出并保留静态壁纸");
     POINT p;GetCursorPos(&p);SetForegroundWindow(mainWin);
     auto cmd=TrackPopupMenu(m,TPM_RETURNCMD|TPM_RIGHTBUTTON|TPM_NONOTIFY,p.x,p.y,0,mainWin,nullptr);
     DestroyMenu(m);PostMessageW(mainWin,WM_NULL,0,0);
@@ -354,14 +433,20 @@ static LRESULT CALLBACK panelProc(HWND h,UINT msg,WPARAM w,LPARAM l){
         return 0;
     case online::IMAGE:
         if(IsWindowVisible(h)&&online::browsing&&w<online::count){
-            failedPreview[w]=l!=online::Ok;
+            failedPreview[w]=static_cast<online::Result>(l);
             for(int n=0;n<6&&page*6+n<itemCount();n++)if(online::rows[page*6+n]==int(w)){
                 if(l==online::Ok)requestPoster(n);
                 else invalidateItem(n);
             }
         }return 0;
-    case online::PROGRESS:if(IsWindowVisible(h))invalidateArea(20,112,700,33);return 0;
-    case online::COMPLETE:downloaded(int(w),int(l));return 0;
+    case online::PROGRESS:
+        if(IsWindowVisible(h)&&online::browsing){
+            for(int n=0;n<6&&page*6+n<itemCount();n++)if(online::rows[page*6+n]==int(w)){
+                invalidateArea(34+(n%3)*234,158+(n/3)*167,108,26);break;
+            }
+        }
+        return 0;
+    case online::COMPLETE:downloaded(int(w),static_cast<online::Result>(l));return 0;
     case WM_MOUSEMOVE:{
         int i=hit(int(GET_X_LPARAM(l)/scale),int(GET_Y_LPARAM(l)/scale));
         if(i!=hover){invalidateItem(hover);hover=i;invalidateItem(i);}
@@ -372,7 +457,7 @@ static LRESULT CALLBACK panelProc(HWND h,UINT msg,WPARAM w,LPARAM l){
     case WM_LBUTTONUP:SetFocus(h);action(hit(int(GET_X_LPARAM(l)/scale),int(GET_Y_LPARAM(l)/scale)));return 0;
     case WM_MOUSEWHEEL:turnPage(GET_WHEEL_DELTA_WPARAM(w)>0?-1:1);return 0;
     case WM_KEYDOWN:
-        if(w==VK_ESCAPE){if(current.empty()&&online::active<0)action(29);else hide();}
+        if(w==VK_ESCAPE){if(current.empty()&&online::queue.empty())action(29);else hide();}
         if(w==VK_LEFT||w==VK_RIGHT)turnPage(w==VK_LEFT?-1:1);
         if(w=='O')browse();
         if(w==VK_SPACE)action(25);
@@ -386,6 +471,7 @@ static LRESULT CALLBACK panelProc(HWND h,UINT msg,WPARAM w,LPARAM l){
     case TRAY:
         if(l==WM_RBUTTONUP)popup();else if(l==WM_LBUTTONUP)show();return 0;
     case WM_APP+11: show();return 0;
+    case still::Failed:if(!quitting&&still::queue.current(unsigned(w)))stillFailed();return 0;
     case Playback::Finished:playbackEnded();return 0;
     case WM_TIMER:
         if(w==1&&!changing){
@@ -393,7 +479,7 @@ static LRESULT CALLBACK panelProc(HWND h,UINT msg,WPARAM w,LPARAM l){
             playbackEnded();
             updatePause();
             if(minutes && list.size()>1 && player && !hold() && clockNow()>=nextChange &&
-               !IsWindowVisible(mainWin) && online::active<0 && !retry)advance();
+               !IsWindowVisible(mainWin) && online::queue.empty() && !retry)advance();
         }else if(w==2&&!changing){
             KillTimer(h,2);retry=false;release();updatePause();
         }
@@ -414,7 +500,7 @@ static LRESULT CALLBACK panelProc(HWND h,UINT msg,WPARAM w,LPARAM l){
         updatePause();return TRUE;
     case WM_DPICHANGED:if(mainWin)sizePanel(LOWORD(w),(RECT*)l);return 0;
     case WM_SYSCOMMAND:if((w&0xfff0)==SC_MINIMIZE && registered){hide();return 0;}break;
-    case WM_CLOSE:if((!current.empty()||online::active>=0)&&registered)hide();else action(29);return 0;
+    case WM_CLOSE:if((!current.empty()||!online::queue.empty())&&registered)hide();else action(29);return 0;
     case WM_ENDSESSION:if(!w)return 0;[[fallthrough]];
     case WM_DESTROY:
         quitting=true;online::stop=true;release();clearImages();Shell_NotifyIconW(NIM_DELETE,&tray);
@@ -450,7 +536,7 @@ int WINAPI wWinMain(HINSTANCE instance,HINSTANCE,LPWSTR,int){
     auto period=get(L"Minutes");
     for(int m:{5,15,30,60})if(period==std::to_wstring(m))minutes=m;
     shuffle=get(L"Shuffle")==L"1";nextChange=clockNow()+minutes*60;
-    auto c=get(L"Cap");cap=c==L"15"?15:c==L"60"?60:30;
+    cap=rates::saved(get(L"Cap"));
     autoPause=get(L"AutoPause")!=L"0";forcedSoft=get(L"CPU")==L"1";current=get(L"File");
     adaptive=get(L"Adaptive")==L"1";
     if(!selected.empty())current=selected;
@@ -482,6 +568,7 @@ int WINAPI wWinMain(HINSTANCE instance,HINSTANCE,LPWSTR,int){
         TranslateMessage(&m);DispatchMessageW(&m);
     }
     release();
+    still::queue.finish();
     posters::worker.finish();clearImages(true);
     online::finish();
     G::GdiplusShutdown(token);CoUninitialize();return 0;

@@ -99,15 +99,17 @@ struct Reader {
         if(c->codec_id==AV_CODEC_ID_HEVC && fps>100 && ex && c->extradata_size>=23 && ex[0]==1){
             int nt=(ex[21]>>3)&7;
             ls=(ex[21]&3)+1;
-            // Apple 239.76/240 fps has 5 layers. Base 15, second 30, third 60.
+            // Stop at the lowest decodable layer that still supplies the
+            // requested rate. A 90 Hz output needs the 119.88 Hz layer.
             if(nt>=4 && nt<=7){
                 sourceLayers=layers=nt;
                 double rate=fps;
-                while(layers>1 && rate>cap+0.5){rate/=2; --layers;}
+                while(layers>1 && rate/2>=cap-0.5){rate/=2; --layers;}
             }
         }
         checked(avcodec_open2(dec,codec,nullptr),"decoder");
     }
+    double decodedRate()const{return fps/(1<<(sourceLayers-layers));}
     void rewindVideo(){
         auto s=fmt->streams[idx];
         checked(av_seek_frame(fmt,idx,s->start_time==AV_NOPTS_VALUE?0:s->start_time,AVSEEK_FLAG_BACKWARD),"loop");
